@@ -10,6 +10,40 @@ pub use std::os::unix::fs::FileExt;
 pub use std::os::unix::net::UnixListener;
 pub use std::os::unix::net::UnixStream;
 
+pub fn peer_pid(socket: &UnixStream) -> io::Result<i32> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    let (level, opt, mut cred) = (
+        libc::SOL_SOCKET,
+        libc::SO_PEERCRED,
+        libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        },
+    );
+    #[cfg(target_os = "macos")]
+    let (level, opt, mut cred) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0i32);
+    let mut size = size_of_val(&cred) as libc::socklen_t;
+    // SAFETY: the connected socket and the platform's credential buffer live past the call.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            level,
+            opt,
+            std::ptr::addr_of_mut!(cred).cast(),
+            &mut size,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(target_os = "linux")]
+    return Ok(cred.pid);
+    #[cfg(target_os = "macos")]
+    return Ok(cred);
+}
+
 /// What a write to a closed pipe fails with: EPIPE.
 pub const CLOSED_PIPE: i32 = libc::EPIPE;
 
@@ -324,6 +358,10 @@ pub struct Detached {
 }
 
 impl Detached {
+    pub fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+
     /// Whether it has ended: no process has its pid, or, on Linux, the process is a zombie its
     /// new parent has not collected yet. Never where its pid did not come.
     ///

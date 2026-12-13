@@ -1462,9 +1462,23 @@ pub struct Vm {
 
 impl Vm {
     pub fn load(dir: &Path) -> Result<Vm> {
+        Self::load_checked(dir, None)
+    }
+
+    pub fn load_checked(dir: &Path, expected: Option<&str>) -> Result<Vm> {
+        use sha2::{Digest, Sha256};
         let file = dir.join(CONFIG_FILE);
         let text =
             std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        if let Some(hash) = expected {
+            let actual: String = Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !hash.eq_ignore_ascii_case(&actual) {
+                bail!("configuration changed since suspend: {}", file.display());
+            }
+        }
         let config: VmConfig =
             toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
         Ok(Vm {

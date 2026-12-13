@@ -726,6 +726,23 @@ mod tests {
         let error = run(&["ctl", "start", "old", "--incoming", "--extra-args='"]).unwrap_err();
         assert!(error.to_string().contains("unbalanced quotes"));
         unchanged();
+        let error = run(&[
+            "ctl",
+            "start",
+            "old",
+            "--incoming",
+            "--incoming-json",
+            "--expected-vm-dir",
+            dir.to_str().unwrap(),
+            "--expected-config-sha256",
+            &"0".repeat(64),
+        ])
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("configuration changed"),
+            "{error}"
+        );
+        unchanged();
         // No system disk: the start reaches preflight without launching a guest.
         let error = run(&["ctl", "start", "old", "--incoming"]).unwrap_err();
         let expected = if crate::host::Profile::supported_on(crate::host::Host::current())

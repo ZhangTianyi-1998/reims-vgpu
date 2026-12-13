@@ -470,6 +470,12 @@ pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<Detached> 
 pub struct Detached(Process);
 
 impl Detached {
+    pub fn pid(&self) -> Option<i32> {
+        // SAFETY: the process handle stays open for the lifetime of Detached.
+        let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.0) };
+        (pid != 0).then_some(pid as i32)
+    }
+
     /// Whether it has ended.
     pub fn ended(&self) -> bool {
         self.0.ended()

@@ -1376,9 +1376,8 @@ pub fn other_using(
 /// (`vm::qmp_socket_outside`), so another VM's socket in the runtime directory stays. Deleted
 /// here, the second QEMU would lock a new file and run on the disks the first one writes, which
 /// on macOS, where QEMU locks no image, nothing else stops.
-fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
-    let sock = vm.qmp_socket_made();
-    crate::vm::check_socket_path(&sock)?;
+fn prepare_run(vm: &Vm, sock: &Path) -> Result<()> {
+    crate::vm::check_socket_path(sock)?;
     std::fs::create_dir_all(vm.logs_dir())?;
     rotate(&vm.qemu_log());
     if vm.config.logs.enabled {
@@ -1387,7 +1386,7 @@ fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
     if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
         private_dir(d)?;
     }
-    Ok(sock)
+    Ok(())
 }
 
 /// Makes `d`, a directory for QMP sockets outside the VMs' own, and refuses one others could put
@@ -1795,6 +1794,7 @@ const NOT_OPENED: &str = "'s window has not opened yet: ";
 pub struct Started {
     /// QEMU's pid.
     pub pid: i32,
+    pub socket: std::path::PathBuf,
     /// A warning about how QEMU runs ([`launch_note`]), for the start's output.
     pub note: Option<String>,
     /// Whether a window shows the VM's screen on the host ([`start_window`]).
@@ -1943,7 +1943,8 @@ pub fn start_with_args(
         headless,
         ..context(vm, host)?
     };
-    let inv = qemu::invocation_with_args(vm, &ctx, incoming)?;
+    let sock = vm.qmp_socket_made();
+    let inv = qemu::invocation_at(vm, &ctx, incoming, &sock)?;
     let manager = UserManager::current();
     let launch = launch(vm.name(), manager);
     if let Launch::Scope(unit) = &launch {
@@ -1956,9 +1957,10 @@ pub fn start_with_args(
         )?;
     }
     let note = launch_note(vm.name(), &launch);
-    let sock = prepare_run(vm)?;
+    prepare_run(vm, &sock)?;
     let started = |pid, progress: &mut dyn FnMut(&str)| Started {
         pid,
+        socket: sock.clone(),
         note: note.clone(),
         window: start_window(vm, &ctx, progress),
     };
@@ -2003,8 +2005,25 @@ pub fn start_with_args(
         let detached = crate::os::spawn_detached(cmd, log)
             .with_context(|| format!("run {}", run.program.display()))?;
 
-        let answers = || qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok();
-        match came_up(&|| pid(vm), &answers, &|| detached.ended()) {
+        let answers = |p, remaining: Duration| {
+            if incoming.is_some() {
+                if detached.pid() != Some(p) || detached.ended() {
+                    bail!("pid file does not name the process started for restore");
+                }
+                qmp::Qmp::incoming(&sock, p, remaining)
+            } else {
+                qmp::Qmp::connect(&sock, Duration::from_secs(2)).map(drop)
+            }
+        };
+        match came_up(
+            &|| pid(vm),
+            &answers,
+            &|| detached.ended(),
+            incoming.is_some(),
+            START_WAIT,
+        )
+        .with_context(|| format!("incoming QEMU {:?} at {}", detached.pid(), sock.display()))?
+        {
             CameUp::Running(p) => return Ok(started(p, progress)),
             CameUp::NotStarted => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
             CameUp::Exited => {
@@ -2035,7 +2054,7 @@ pub fn start_with_args(
 /// What a start's QEMU did while [`came_up`] waited for it.
 #[derive(Debug, PartialEq, Eq)]
 enum CameUp {
-    /// It runs, with this pid: QMP answered, or its pid file still named it at [`START_WAIT`].
+    /// QMP answered, or a cold start's pid file still named it at [`START_WAIT`].
     Running(i32),
     /// It exited: its pid file named it, then no running QEMU; or its process ended without
     /// writing it; or it wrote none within [`PID_FILE_WAIT`].
@@ -2059,31 +2078,50 @@ const PID_FILE_WAIT: Duration = Duration::from_secs(10);
 /// Each end is looked at once more 200 ms later, for a pid file written meanwhile.
 fn came_up(
     pid: &dyn Fn() -> Option<i32>,
-    answers: &dyn Fn() -> bool,
+    answers: &dyn Fn(i32, Duration) -> Result<()>,
     ended: &dyn Fn() -> bool,
-) -> CameUp {
+    incoming: bool,
+    wait: Duration,
+) -> Result<CameUp> {
     let start = Instant::now();
     let mut seen = false;
+    let mut last_error = None;
     loop {
         if let Some(p) = pid() {
             seen = true;
-            if answers() {
-                return CameUp::Running(p);
+            let remaining = wait.saturating_sub(start.elapsed());
+            if !remaining.is_zero() {
+                match answers(p, remaining) {
+                    Ok(())
+                        if !incoming
+                            || (!ended() && pid() == Some(p) && start.elapsed() < wait) =>
+                    {
+                        return Ok(CameUp::Running(p));
+                    }
+                    Ok(()) => bail!("incoming QEMU {p} changed or timed out during the probe"),
+                    Err(e) => last_error = Some(e),
+                }
             }
         } else if seen || ended() || start.elapsed() > PID_FILE_WAIT {
             // QEMU wrote its pid file and exited, exited without writing it, or never wrote it.
             std::thread::sleep(Duration::from_millis(200));
             if pid().is_none() {
-                return CameUp::Exited;
+                return Ok(CameUp::Exited);
             }
         }
-        if start.elapsed() > START_WAIT {
+        if start.elapsed() >= wait {
             return match pid() {
-                Some(p) => CameUp::Running(p),
-                None => CameUp::NotStarted,
+                Some(p) if incoming => {
+                    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("start timeout")))
+                        .with_context(|| {
+                            format!("pid {p} did not become ready for incoming migration")
+                        })
+                }
+                Some(p) => Ok(CameUp::Running(p)),
+                None => Ok(CameUp::NotStarted),
             };
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(150).min(wait.saturating_sub(start.elapsed())));
     }
 }
 
@@ -3990,6 +4028,37 @@ mod tests {
         assert_eq!(format!("{e:#}"), "kv-26 already runs (pid 4242)");
     }
 
+    #[test]
+    fn incoming_requires_a_live_unchanged_pid_and_an_answer_before_timeout() {
+        let pid = || Some(42);
+        let silent = |_: i32, _: Duration| bail!("silent QMP");
+        let wait = Duration::from_millis(40);
+        let error = came_up(&pid, &silent, &|| false, true, wait).unwrap_err();
+        assert!(format!("{error:#}").contains("silent QMP"));
+        assert_eq!(
+            came_up(&pid, &silent, &|| false, false, wait).unwrap(),
+            CameUp::Running(42)
+        );
+        let id = std::cell::Cell::new(42);
+        let replaced = |_, _| {
+            id.set(43);
+            Ok(())
+        };
+        assert!(came_up(&|| Some(id.get()), &replaced, &|| false, true, START_WAIT).is_err());
+        let attempts = std::cell::Cell::new(0);
+        let late = |_, _| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                bail!("still starting");
+            }
+            Ok(())
+        };
+        assert_eq!(
+            came_up(&pid, &late, &|| false, true, START_WAIT).unwrap(),
+            CameUp::Running(42)
+        );
+    }
+
     /// A start whose QEMU exits before it writes its pid file, as QEMU does where it cannot set
     /// up a host port to forward, says so once QEMU's process has ended, run detached as a start
     /// runs it, not 10 s in (a start so refused waited 10-11 s); one whose pid file names a
@@ -4016,7 +4085,14 @@ mod tests {
         let detached = crate::os::spawn_detached(stand_in, log).unwrap();
         let t = Instant::now();
         assert!(!detached.ended(), "it runs");
-        let came = came_up(&|| pid_at(&pidfile), &|| false, &|| detached.ended());
+        let came = came_up(
+            &|| pid_at(&pidfile),
+            &|_, _| bail!("no socket"),
+            &|| detached.ended(),
+            false,
+            START_WAIT,
+        )
+        .unwrap();
         let took = t.elapsed();
         assert_eq!(came, CameUp::Exited);
         assert!(
@@ -4024,7 +4100,14 @@ mod tests {
             "said {took:?} in, for a QEMU that ran about 2 s"
         );
         let mut running = test_qemu(&pidfile, 30);
-        let came = came_up(&|| pid_at(&pidfile), &|| true, &|| false);
+        let came = came_up(
+            &|| pid_at(&pidfile),
+            &|_, _| Ok(()),
+            &|| false,
+            false,
+            START_WAIT,
+        )
+        .unwrap();
         let _ = running.kill();
         let _ = running.wait();
         assert_eq!(came, CameUp::Running(running.id() as i32));
@@ -4327,7 +4410,7 @@ mod tests {
         assert_ne!(theirs, sock);
         std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
         std::fs::write(&theirs, "").unwrap();
-        assert_eq!(prepare_run(&vm).unwrap(), sock);
+        prepare_run(&vm, &sock).unwrap();
         assert_eq!(std::fs::read_to_string(vm.pidfile()).unwrap(), "1234\n");
         assert!(sock.exists());
         assert!(theirs.exists());

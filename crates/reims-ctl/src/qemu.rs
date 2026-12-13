@@ -395,6 +395,15 @@ fn qemu_option(arg: &str) -> Option<(&str, Option<&str>)> {
 }
 
 pub fn invocation_with_args(vm: &Vm, ctx: &Ctx, incoming: Option<&[String]>) -> Result<Invocation> {
+    invocation_at(vm, ctx, incoming, &vm.qmp_socket_made())
+}
+
+pub fn invocation_at(
+    vm: &Vm,
+    ctx: &Ctx,
+    incoming: Option<&[String]>,
+    socket: &Path,
+) -> Result<Invocation> {
     let c = &vm.config;
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
@@ -403,7 +412,7 @@ pub fn invocation_with_args(vm: &Vm, ctx: &Ctx, incoming: Option<&[String]>) -> 
         Profile::Q35X86_64 => q35(vm, ctx, &mut a)?,
         Profile::VmappleArm64 => vmapple(vm, ctx, &mut a)?,
     }
-    common(vm, ctx, &mut a)?;
+    common(vm, ctx, &mut a, socket)?;
     if let Some(extra) = incoming {
         let mut args = extra.iter();
         while let Some(arg) = args.next() {
@@ -1095,7 +1104,7 @@ pub fn opens_window(vm: &Vm, ctx: &Ctx) -> bool {
     ctx.host.os == Os::Mac || ctx.screen
 }
 
-fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
+fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>, socket: &Path) -> Result<()> {
     let c = &vm.config;
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
     if !c.network.enabled {
@@ -1110,10 +1119,7 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         push(&["-serial", "none"]);
     }
     push(&["-monitor", "none"]);
-    push(&[
-        "-qmp",
-        &format!("unix:{},server=on,wait=off", optp(&vm.qmp_socket_made())),
-    ]);
+    push(&["-qmp", &format!("unix:{},server=on,wait=off", optp(socket))]);
     push(&["-trace", SHUTDOWN_TRACE]);
     push(&["-pidfile", &vm.pidfile().to_string_lossy()]);
     Ok(())

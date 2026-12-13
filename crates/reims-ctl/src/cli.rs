@@ -87,6 +87,15 @@ pub enum Cmd {
             allow_hyphen_values = true
         )]
         extra_args: Option<String>,
+        /// Check the exact vm.toml bytes being loaded against the suspended VM
+        #[arg(long, requires_all = ["incoming", "expected_vm_dir"])]
+        expected_config_sha256: Option<String>,
+        /// Require the registered directory to match the suspended VM
+        #[arg(long, requires = "expected_config_sha256")]
+        expected_vm_dir: Option<PathBuf>,
+        /// Return the verified QEMU pid and its management socket as JSON
+        #[arg(long, requires = "incoming")]
+        incoming_json: bool,
     },
     /// Shut a VM down; if the guest has not shut down when the timeout ends, power it off
     #[command(after_help = STOP_HELP)]
@@ -1026,9 +1035,29 @@ pub fn main(cli: Cli) -> Result<i32> {
             headless,
             incoming,
             extra_args,
+            expected_config_sha256,
+            expected_vm_dir,
+            incoming_json,
         } => {
-            let mut vm = Registry::load()?.open(&name)?;
-            let mut progress = |p: &str| println!("{name}: {p}");
+            let reg = Registry::load()?;
+            let mut vm = if let Some(dir) = expected_vm_dir {
+                let entry = reg
+                    .find(&name)
+                    .with_context(|| format!("no VM named {name}"))?;
+                if entry.dir.canonicalize()? != dir.canonicalize()? {
+                    bail!("registered directory changed since suspend: {name}");
+                }
+                Vm::load_checked(&entry.dir, expected_config_sha256.as_deref())?
+            } else {
+                reg.open(&name)?
+            };
+            let mut progress = |p: &str| {
+                if incoming_json {
+                    eprintln!("{name}: {p}");
+                } else {
+                    println!("{name}: {p}");
+                }
+            };
             let (first, args) = if incoming {
                 (Vec::new(), Some(incoming_args(&vm, extra_args.as_deref())?))
             } else {
@@ -1043,6 +1072,13 @@ pub fn main(cli: Cli) -> Result<i32> {
             }
             let started =
                 runtime::start_with_args(&vm, host, headless, args.as_deref(), &mut progress)?;
+            if incoming_json {
+                println!(
+                    "{}",
+                    serde_json::json!({"pid": started.pid, "socket": started.socket})
+                );
+                return Ok(0);
+            }
             if let Some(n) = &started.note {
                 eprintln!("warning: {n}");
             }
@@ -1684,6 +1720,9 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
     add("state", runtime::state_line(vm, runtime::pid(vm), full));
     add("kind", c.profile.describe(host).into());
     add("directory", paths::tilde(&vm.dir));
+    if std::env::var_os("REIMS_CTL_INSPECT_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        add("qmp socket", vm.qmp_socket().display().to_string());
+    }
     add("cpus", c.cpus.to_string());
     add("memory", format_mib(c.memory_mib));
     // A disk in the VM's directory by its file name: the directory is the line above.

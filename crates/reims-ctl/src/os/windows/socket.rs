@@ -84,6 +84,29 @@ fn raw(s: &OwnedSocket) -> ws::SOCKET {
 pub struct UnixStream(Arc<OwnedSocket>);
 
 impl UnixStream {
+    pub fn peer_pid(&self) -> io::Result<i32> {
+        let mut pid = 0u64;
+        let mut returned = 0;
+        // SAFETY: the socket stays open, and the output buffer holds a Windows ULONG_PTR.
+        let result = unsafe {
+            ws::WSAIoctl(
+                raw(&self.0),
+                ws::SIO_AF_UNIX_GETPEERPID,
+                std::ptr::null(),
+                0,
+                (&mut pid as *mut u64).cast(),
+                size_of_val(&pid) as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if result == ws::SOCKET_ERROR {
+            return Err(last_error());
+        }
+        Ok(pid as i32)
+    }
+
     pub fn connect(path: &Path) -> io::Result<UnixStream> {
         let a = address(path)?;
         let s = socket()?;

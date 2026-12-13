@@ -165,9 +165,9 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 - (std::shared_ptr<RgfxMemoryShadow>)rgfxShadow;
 #endif
 
-/// Whether the buffer lies over the caller's bytes (bufferWithBytesNoCopy), whose memory past
-/// the length is the caller's own.
-- (BOOL)rgfxOverCallerBytes;
+/// Bytes a texture may copy in place, including a no-copy allocation's known tail.
+/// Zero for a write to read-only memory.
+- (NSUInteger)rgfxTextureCopyLengthForWrite:(BOOL)write;
 
 /// The id a didModifyRange: of the buffer names to the host where it names one with nothing to
 /// do first: a Managed buffer whose CPU copy is the device's memory, neither pages of its own

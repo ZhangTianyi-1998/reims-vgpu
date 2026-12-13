@@ -307,6 +307,7 @@ void syncAsCommitted(std::initializer_list<id> textures);
 @end
 @interface RgfxTailDevice : NSObject
 @property(nonatomic, strong) NSMutableData *tail;
+@property(nonatomic) NSInteger blitError;
 @property(nonatomic) NSUInteger texelBytes;
 @property(nonatomic) NSUInteger blits;
 @property(nonatomic) NSUInteger lastY;
@@ -337,6 +338,10 @@ void syncAsCommitted(std::initializer_list<id> textures);
          toTexture:(BOOL)toTexture
 {
 	CHECK(slice == 0);
+	if (_device.blitError) {
+		_device.blits++;
+		return;
+	}
 	const NSUInteger tb = _device.texelBytes;
 	uint8_t *staged = static_cast<uint8_t *>(stage.contents) + stageOffset;
 	for (NSUInteger y = 0; y < size.height; y++) {
@@ -403,7 +408,11 @@ void syncAsCommitted(std::initializer_list<id> textures);
 }
 - (MTLCommandBufferStatus)status
 {
-	return MTLCommandBufferStatusCompleted;
+	return _device.blitError ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+}
+- (NSError *)error
+{
+	return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:_device.blitError userInfo:nil];
 }
 @end
 @interface RgfxTailQueue : NSObject
@@ -1719,6 +1728,36 @@ void test_texture_cpu_copies()
 	[tex replaceRegion:MTLRegionMake2D(3, 0, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:8];
 	[tex replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:in bytesPerRow:4];
 	CHECK(memory[16] == 0xee && memory[16 + 12] == 0xee);
+	[tex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:in bytesPerRow:0];
+	CHECK(memory[16] == 0xee && memory[48] == 0xee);
+
+	// One row of ARGB8 takes four bytes a texel. Only the 1D forms allow a zero read stride.
+	MTLTextureDescriptor *line = [desc copy];
+	line.pixelFormat = static_cast<MTLPixelFormat>(84);
+	line.height = 1;
+	for (MTLTextureType type : {MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D}) {
+		line.textureType = type;
+		RgfxTexture *argb = [RgfxTexture textureWithDescriptor:line
+		                                               buffer:buf
+		                                               offset:16
+		                                          bytesPerRow:32
+		                                               device:nil
+		                                           serializer:&fx.ser];
+		CHECK(argb != nil);
+		const MTLRegion row = MTLRegionMake1D(1, 2);
+		std::memset(memory.data() + 20, 0xee, 8);
+		[argb replaceRegion:row mipmapLevel:0 withBytes:in bytesPerRow:0];
+		CHECK(std::memcmp(memory.data() + 20, in, 8) == 0);
+		CHECK(memory[19] == 0xee && memory[28] == 0xee);
+		std::memset(out, 0xff, sizeof out);
+		[argb getBytes:out bytesPerRow:0 fromRegion:row mipmapLevel:0];
+		if (type == MTLTextureType2D)
+			CHECK(out[0] == 0xff);
+		else
+			CHECK(std::memcmp(out, in, 8) == 0);
+		[argb getBytes:out bytesPerRow:8 fromRegion:row mipmapLevel:0];
+		CHECK(std::memcmp(out, in, 8) == 0 && out[8] == 0xff);
+	}
 
 	// A Private texture: refused, nothing posted. A Shared device texture with no device:
 	// no queue to blit on, nothing posted.
@@ -4204,7 +4243,7 @@ void test_apple_textures_past_a_buffers_allocation_answer_nil()
 // inside the buffer's allocation on the AMD 5300M, the Intel 630 and the M3 Max (oracle_pastlen,
 // docs/graphics-kext/dgpu-oracle.md Q11). The bytes inside the length, a row's or a texel's across
 // it among them, the CPU copies in place. The guest's memory past the length is neither read nor
-// written, and a copy inside the length blits nothing. A no-copy buffer's copies stay in place.
+// written. A no-copy buffer may also copy in place within the caller's known allocation.
 void test_buffer_texture_copies_past_the_length_reach_the_tail()
 {
 	Fixture fx;
@@ -4212,8 +4251,10 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
 	RgfxRegion region(mem.data(), mem.size());
 	RgfxRegionSlabSource slabSource(region, fx.ser);
 	RgfxSlabs slabs(slabSource);
-	uint8_t *app = static_cast<uint8_t *>(aligned_alloc(0x4000, 0x4000)); // a no-copy buffer's
+	uint8_t *app = static_cast<uint8_t *>(aligned_alloc(0x4000, 0x4000));
 	CHECK(app != nullptr);
+	vm_address_t mapping = 0;
+	CHECK(vm_allocate(mach_task_self(), &mapping, 0x4000, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
 	@autoreleasepool {
 		RgfxTailDevice *device = [RgfxTailDevice new];
 		device.tail = [NSMutableData dataWithLength:0x1000];
@@ -4294,34 +4335,101 @@ void test_buffer_texture_copies_past_the_length_reach_the_tail()
 		CHECK(pastUntouched() && device.blits == 4);
 		CHECK(ringEmpty(fx.ring));
 
-		// A no-copy buffer's bytes past its length are the app's own memory, which Metal's CPU
-		// copies reach in place, faulting where the app's mapping ends: getBytes: and
-		// replaceRegion: of rows past its length copy them in place and blit nothing.
+		// The caller's allocation holds both rows, including the one past the length.
 		for (size_t i = 0; i < 0x4000; i++)
 			app[i] = static_cast<uint8_t>(i * 5);
-		RgfxBuffer *noCopy = [RgfxBuffer bufferWithBytesNoCopy:app
-		                                                length:length
-		                                               options:MTLResourceStorageModeShared
-		                                           deallocator:nil
-		                                             maxLength:0
-		                                                region:&region
-		                                                 slabs:&slabs
-		                                                device:(id<MTLDevice>)device
-		                                            serializer:&fx.ser];
-		CHECK(noCopy != nil && [noCopy contents] == app);
-		drainRing(fx.ring);
 		device.texelBytes = 4;
-		id<MTLTexture> appRows = [noCopy newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
-		CHECK(appRows != nil);
-		drainRing(fx.ring);
+		auto overCaller = [&](uint8_t *p) {
+			RgfxBuffer *noCopy = [RgfxBuffer bufferWithBytesNoCopy:p
+			                                                length:length
+			                                               options:MTLResourceStorageModeShared
+			                                           deallocator:nil
+			                                             maxLength:0
+			                                                region:&region
+			                                                 slabs:&slabs
+			                                                device:(id<MTLDevice>)device
+			                                            serializer:&fx.ser];
+			CHECK(noCopy != nil && [noCopy contents] == p);
+			drainRing(fx.ring);
+			id<MTLTexture> t = [noCopy newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
+			CHECK(t != nil);
+			drainRing(fx.ring);
+			return t;
+		};
+		id<MTLTexture> appRows = overCaller(app);
 		std::memset(out, 0, sizeof out);
 		[appRows getBytes:out bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 15, 64, 2) mipmapLevel:0];
 		CHECK(std::memcmp(out, app + 0xf00, 512) == 0);
 		[appRows replaceRegion:MTLRegionMake2D(0, 15, 64, 2) mipmapLevel:0 withBytes:in bytesPerRow:256];
 		CHECK(std::memcmp(app + 0xf00, in, 512) == 0);
 		CHECK(device.blits == 4);
+
+		// A zero stride and an explicit one must reach the same row, in both directions.
+		const MTLRegion last = MTLRegionMake2D(0, 16, 64, 1);
+		auto roundTrip = [&](id<MTLTexture> t, uint8_t *backing, bool inPlace) {
+			const uint8_t before = backing[length - 1], after = backing[length + 256];
+			for (NSUInteger stride : {0u, 256u}) {
+				const NSUInteger blits = device.blits;
+				std::memset(in, stride == 0 ? 0xa1 : 0xb2, 256);
+				std::memset(out, 0, 256);
+				std::memset(backing + length, 0x11, 256);
+				std::memset(tail, 0x22, 257);
+				[t replaceRegion:last mipmapLevel:0 withBytes:in bytesPerRow:stride];
+				[t getBytes:out bytesPerRow:256 fromRegion:last mipmapLevel:0];
+				CHECK(std::memcmp(in, out, 256) == 0);
+				CHECK(std::memcmp(in, inPlace ? backing + length : tail, 256) == 0);
+				CHECK(inPlace ? tail[0] == 0x22 : backing[length] == 0x11);
+				CHECK(backing[length - 1] == before && backing[length + 256] == after);
+				CHECK(tail[256] == 0x22 && device.blits == blits + (inPlace ? 0 : 2));
+			}
+		};
+		roundTrip(appRows, app, true);
+		// A VM mapping beyond the declared bytes need not belong to the buffer.
+		auto *mapped = reinterpret_cast<uint8_t *>(mapping);
+		roundTrip(overCaller(mapped), mapped, false);
+		roundTrip(rows, memory.data(), false);
+		CHECK(pastUntouched());
+
+		// A host that refused the texture reports InvalidResource on the first blit.
+		// Other errors leave the texture on the device path.
+		const NSUInteger blits = device.blits;
+		device.blitError = MTLCommandBufferErrorTimeout;
+		std::memset(out, 0xff, 256);
+		[rows getBytes:out bytesPerRow:256 fromRegion:last mipmapLevel:0];
+		CHECK(out[0] == 0xff && device.blits == blits + 1);
+		device.blitError = MTLCommandBufferErrorInvalidResource;
+		[rows replaceRegion:last mipmapLevel:0 withBytes:in bytesPerRow:0];
+		uint8_t patch[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+		[rows replaceRegion:MTLRegionMake2D(3, 16, 2, 1) mipmapLevel:0 withBytes:patch bytesPerRow:8];
+		std::memcpy(in + 12, patch, sizeof patch);
+		[rows getBytes:out bytesPerRow:256 fromRegion:last mipmapLevel:0];
+		CHECK(std::memcmp(out, in, 256) == 0 && device.blits == blits + 2);
+		CHECK(pastUntouched());
+
+		// A second texture has its own tail. One row spans two pages beyond the buffer.
+		MTLTextureDescriptor *wide = [desc copy];
+		wide.width = 1088;
+		wide.height = 1;
+		id<MTLTexture> far = [buf newTextureWithDescriptor:wide offset:length bytesPerRow:4352];
+		CHECK(far != nil);
+		drainRing(fx.ring);
+		const MTLRegion crossing = MTLRegionMake2D(1023, 0, 2, 1);
+		[far getBytes:out bytesPerRow:8 fromRegion:crossing mipmapLevel:0];
+		CHECK(std::all_of(out, out + 8, [](uint8_t v) { return v == 0; }));
+		[far replaceRegion:crossing mipmapLevel:0 withBytes:patch bytesPerRow:0];
+		[far getBytes:out bytesPerRow:8 fromRegion:crossing mipmapLevel:0];
+		CHECK(std::memcmp(out, patch, sizeof patch) == 0 && device.blits == blits + 3);
+		device.blitError = 0;
+
+		CHECK(vm_protect(mach_task_self(), mapping, 0x4000, false, VM_PROT_READ) == KERN_SUCCESS);
+		id<MTLTexture> readOnly = overCaller(mapped);
+		const MTLRegion first = MTLRegionMake2D(0, 0, 64, 1);
+		[readOnly replaceRegion:first mipmapLevel:0 withBytes:in bytesPerRow:0];
+		[readOnly getBytes:out bytesPerRow:256 fromRegion:first mipmapLevel:0];
+		CHECK(std::all_of(out, out + 256, [](uint8_t v) { return v == 0; }));
 	}
 	drainRing(fx.ring);
+	CHECK(vm_deallocate(mach_task_self(), mapping, 0x4000) == KERN_SUCCESS);
 	free(app);
 }
 

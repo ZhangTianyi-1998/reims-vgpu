@@ -11,6 +11,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <malloc/malloc.h>
 #include <os/lock.h>
 
 #include <algorithm>
@@ -268,9 +269,9 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	// YES where the buffer itself is the one a BUFFER_OVER_PAGES made over the block: a Shared
 	// one, not a Managed one over its copy (rgfxOverPagesItself).
 	BOOL _overPagesItself;
-	// YES for the buffer newBufferWithBytesNoCopy: makes (bufferWithBytesNoCopy), over the
-	// caller's bytes, which stays NonVolatile (setPurgeableState:).
-	BOOL _noCopy;
+	// A no-copy buffer always has a nonzero length. Its caller's allocation may be larger.
+	NSUInteger _noCopyLength;
+	BOOL _readOnly;
 	// YES for a Shared buffer over a pages block the host placed
 	// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER): `_gpuAddress` is 0 until its first read asks the
 	// host (RgfxSerializer::pagesBufferAddress), and holds the answer from then on.
@@ -454,8 +455,10 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 {
 	if (maxLength != 0 && length > maxLength)
 		return nil;
+	bool writable = true;
 	RgfxBuffer *buffer = [RgfxBuffer bufferOverBytes:pointer
 	                                          length:length
+	                                        writable:&writable
 	                                         options:options
 	                                     deallocator:deallocator
 	                                          region:region
@@ -464,7 +467,18 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	                                      serializer:serializer];
 	if (buffer != nil) {
 		buffer->_allocatedSize = rgfxPagesSpanned(buffer->_contents, length);
-		buffer->_noCopy = YES;
+		buffer->_noCopyLength = length;
+		buffer->_readOnly = !writable;
+		// Only an allocation starting here establishes an extent beyond the supplied bytes.
+		// The pages a VM mapping spans, or the device region, may hold other buffers.
+		if (writable && pointer != nullptr && !region->contains(pointer, length)) {
+			const NSUInteger size = malloc_size(pointer);
+			bool tailWritable;
+			if (size > length &&
+			    rgfxMappedReadable(static_cast<uint8_t *>(pointer) + length, size - length,
+			                       &tailWritable) && tailWritable)
+				buffer->_noCopyLength = size;
+		}
 	}
 	return buffer;
 }
@@ -472,6 +486,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 // bufferWithBytesNoCopy's buffer, before it answers its allocatedSize.
 + (instancetype)bufferOverBytes:(void *)pointer
                          length:(NSUInteger)length
+                       writable:(bool *)writable
                         options:(MTLResourceOptions)options
                     deallocator:(void (^)(void *, NSUInteger))deallocator
                          region:(RgfxRegion *)region
@@ -498,8 +513,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 		rgfxOwesEscapeNote(placed, options, serializer);
 		return placed;
 	}
-	bool writable = true;
-	if (pointer != nullptr && !rgfxMappedReadable(pointer, length, &writable))
+	if (pointer != nullptr && !rgfxMappedReadable(pointer, length, writable))
 		return nil;
 	// The app's own pages in place, where the kext wires them for the buffer and the host maps
 	// them: a Shared buffer's memory, and a Managed buffer's CPU copy, where the device makes a
@@ -517,12 +531,12 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	// a shadow in a slab below, which never writes back to read-only memory.
 	const bool managed = (options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged;
 	const bool overPages =
-	    writable ? !managed || slabs->overCopy(static_cast<uint32_t>(options)) : !managed;
+	    *writable ? !managed || slabs->overCopy(static_cast<uint32_t>(options)) : !managed;
 	if (pointer != nullptr && overPages && region->hasPagesBlocks()) {
 		RgfxBuffer *inPlace = [RgfxBuffer bufferOverPagesOf:pointer
 		                                             length:length
 		                                            options:options
-		                                           writable:writable
+		                                           writable:*writable
 		                                        deallocator:appDeallocator
 		                                             region:region
 		                                             device:device
@@ -543,7 +557,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	std::shared_ptr<RgfxMemoryShadow> shadow;
 	void *contents = pointer;
 	if (pointer != nullptr) {
-		shadow = std::make_shared<RgfxMemoryShadow>(pointer, bytes, length, writable);
+		shadow = std::make_shared<RgfxMemoryShadow>(pointer, bytes, length, *writable);
 		if (!shadow->ok()) {
 			slabs->give(range);
 			return nil;
@@ -876,7 +890,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 // keeps the state it is told (RgfxResource).
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
-	if (_noCopy) {
+	if (_noCopyLength != 0) {
 		return MTLPurgeableStateNonVolatile;
 	}
 	return [super setPurgeableState:state];
@@ -966,9 +980,11 @@ RGFX_RESOURCE_SPI
 
 // --- what a buffer that is not sparse or remote answers ------------------------------
 
-- (BOOL)rgfxOverCallerBytes
+- (NSUInteger)rgfxTextureCopyLengthForWrite:(BOOL)write
 {
-	return _noCopy;
+	if (write && _readOnly)
+		return 0;
+	return _noCopyLength ? _noCopyLength : _length;
 }
 
 // The bytes from the buffer's start the host's platform makes a texture over it end within, for a
@@ -998,7 +1014,7 @@ RGFX_RESOURCE_SPI
 	if (heap != nil)
 		return heap.size;
 	const uint64_t g = kRgfxAllocationGranule;
-	if (_noCopy) {
+	if (_noCopyLength != 0) {
 		const uint64_t start = reinterpret_cast<uintptr_t>(_contents) & (g - 1);
 		return (start + _length + g - 1) / g * g;
 	}

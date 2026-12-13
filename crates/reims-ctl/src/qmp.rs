@@ -22,6 +22,33 @@ pub struct Qmp {
 }
 
 impl Qmp {
+    /// Handshake and query the same peer. A busy listener, or a stream of events, can
+    /// otherwise stretch a per-read timeout past the caller's entire start budget.
+    pub fn incoming(socket: &Path, pid: i32, budget: Duration) -> Result<()> {
+        let socket = socket.to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().spawn(move || {
+            let probe = || -> Result<()> {
+                let mut q = Self::connect(&socket, budget.min(Duration::from_secs(2)))?;
+                #[cfg(windows)]
+                let peer = q.writer.peer_pid()?;
+                #[cfg(unix)]
+                let peer = crate::os::peer_pid(&q.writer)?;
+                if pid != peer {
+                    bail!("QMP belongs to pid {peer}, expected {pid}");
+                }
+                let status = q.execute("query-status", None)?;
+                if status["status"] != "inmigrate" || status["running"] != false {
+                    bail!("expected inmigrate, got {status}");
+                }
+                Ok(())
+            };
+            let _ = tx.send(probe());
+        })?;
+        rx.recv_timeout(budget)
+            .context("waiting for QMP query-status")?
+    }
+
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Qmp> {
         let s = UnixStream::connect(socket);
         #[cfg(test)]
@@ -170,6 +197,43 @@ pub fn run(socket: &Path, command: &str, arguments: Option<Value>) -> Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_checks_peer_and_runstate_on_one_connection() {
+        let env = crate::testenv::Env::new("incoming-qmp");
+        let pid = std::process::id() as i32;
+        for (index, (status, running, expected_pid, ready)) in [
+            ("inmigrate", false, pid, true),
+            ("inmigrate", true, pid, false),
+            ("running", true, pid, false),
+            ("paused", false, pid, false),
+            ("prelaunch", false, pid, false),
+            ("inmigrate", false, pid + 1, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = env.root.join(format!("i{index}"));
+            let server = crate::os::UnixListener::bind(&path).unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut conn = server.incoming().next().unwrap().unwrap();
+                writeln!(conn, "{}", json!({"QMP":{}})).unwrap();
+                let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+                let mut answer = |name, value| {
+                    let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                    assert_eq!(msg["execute"], name);
+                    writeln!(conn, "{}", json!({"return":value})).unwrap();
+                };
+                answer("qmp_capabilities", json!({}));
+                if pid == expected_pid {
+                    answer("query-status", json!({"status":status,"running":running}));
+                }
+            });
+            let result = Qmp::incoming(&path, expected_pid, Duration::from_secs(3));
+            assert_eq!(result.is_ok(), ready, "{result:?}");
+            worker.join().unwrap();
+        }
+    }
 
     /// A QMP socket at `sock` served as QEMU serves one: a client at a time, greeted and each of
     /// its commands answered, and the next accepted only once that one has left (the module's

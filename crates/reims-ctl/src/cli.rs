@@ -76,11 +76,14 @@ pub enum Cmd {
         /// follow. Nothing is saved: the next start without it opens the windows again.
         #[arg(long)]
         headless: bool,
-        /// More QEMU arguments for this start only, as one shell-quoted string; they add to
-        /// the VM's own and are not saved. Quote an argument with spaces in '...' or "...", and
-        /// one with a backslash, as a Windows path has, in '...': a backslash anywhere else is
-        /// refused
-        #[arg(long, allow_hyphen_values = true)]
+        /// Wait for QMP migrate-incoming on this start of an x86-64 VM
+        #[arg(long)]
+        incoming: bool,
+        /// More QEMU arguments for this start only, as one shell-quoted string (or replace the
+        /// VM's extra QEMU arguments when combined with --incoming); they are not saved. Quote an
+        /// argument with spaces in '...' or "...", and one with a backslash, as a Windows path
+        /// has, in '...': a backslash anywhere else is refused
+        #[arg(long, value_name = "ARGS", allow_hyphen_values = true)]
         extra_args: Option<String>,
         /// KEY=VALUE for QEMU's environment, for this start only; KEY letters, digits and _,
         /// not starting with a digit; KEY= drops the VM's own KEY for this start, as `set --env
@@ -88,6 +91,15 @@ pub enum Cmd {
         /// sets or inherits (repeatable)
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Check the exact vm.toml bytes being loaded against the suspended VM
+        #[arg(long, requires_all = ["incoming", "expected_vm_dir"])]
+        expected_config_sha256: Option<String>,
+        /// Require the registered directory to match the suspended VM
+        #[arg(long, requires = "expected_config_sha256")]
+        expected_vm_dir: Option<PathBuf>,
+        /// Return the verified QEMU pid and its management socket as JSON
+        #[arg(long, requires = "incoming")]
+        incoming_json: bool,
     },
     /// Shut a VM down; if the guest has not shut down when the timeout ends, power it off
     #[command(after_help = STOP_HELP)]
@@ -1029,7 +1041,14 @@ pub fn main(cli: Cli) -> Result<i32> {
     // The first run after an update brings the VMs an older reims-ctl made up to date, telling
     // of it on stderr, so a command's output stays as it is; reims-ctl's own commands, which the
     // installer and reims-ctl run, leave it to the user's.
-    if !matches!(cmd, Cmd::VulkanProbe | Cmd::RecordInstall { .. }) {
+    let skip_migrations = match &cmd {
+        Cmd::VulkanProbe | Cmd::RecordInstall { .. } | Cmd::Start { incoming: true, .. } => true,
+        Cmd::List { .. } | Cmd::Show { .. } => {
+            std::env::var_os("REIMS_CTL_INSPECT_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"))
+        }
+        _ => false,
+    };
+    if !skip_migrations {
         crate::migrate::run(&mut |s| eprintln!("{s}"));
     }
     match cmd {
@@ -1043,12 +1062,45 @@ pub fn main(cli: Cli) -> Result<i32> {
         Cmd::Start {
             name,
             headless,
+            incoming,
             extra_args,
             env,
+            expected_config_sha256,
+            expected_vm_dir,
+            incoming_json,
         } => {
-            let extras = runtime::StartExtras::parse(extra_args.as_deref(), &env)?;
-            let mut vm = Registry::load()?.open(&name)?;
-            let first = runtime::prepare(&mut vm, &mut |p| println!("{name}: {p}"));
+            let extras = runtime::StartExtras::parse(
+                if incoming {
+                    None
+                } else {
+                    extra_args.as_deref()
+                },
+                &env,
+            )?;
+            let reg = Registry::load()?;
+            let mut vm = if let Some(dir) = expected_vm_dir {
+                let entry = reg
+                    .find(&name)
+                    .with_context(|| format!("no VM named {name}"))?;
+                if entry.dir.canonicalize()? != dir.canonicalize()? {
+                    bail!("registered directory changed since suspend: {name}");
+                }
+                Vm::load_checked(&entry.dir, expected_config_sha256.as_deref())?
+            } else {
+                reg.open(&name)?
+            };
+            let mut progress = |p: &str| {
+                if incoming_json {
+                    eprintln!("{name}: {p}");
+                } else {
+                    println!("{name}: {p}");
+                }
+            };
+            let (first, args) = if incoming {
+                (Vec::new(), Some(incoming_args(&vm, extra_args.as_deref())?))
+            } else {
+                (runtime::prepare(&mut vm, &mut progress), None)
+            };
             for w in first
                 .into_iter()
                 .chain(runtime::warnings(&vm, host))
@@ -1056,9 +1108,21 @@ pub fn main(cli: Cli) -> Result<i32> {
             {
                 eprintln!("warning: {w}");
             }
-            let started = runtime::start(&vm, host, headless, &extras, &mut |p| {
-                println!("{name}: {p}")
-            })?;
+            let started = runtime::start_with_args(
+                &vm,
+                host,
+                headless,
+                &extras,
+                args.as_deref(),
+                &mut progress,
+            )?;
+            if incoming_json {
+                println!(
+                    "{}",
+                    serde_json::json!({"pid": started.pid, "socket": started.socket})
+                );
+                return Ok(0);
+            }
             if let Some(n) = &started.note {
                 eprintln!("warning: {n}");
             }
@@ -1292,6 +1356,18 @@ pub fn script_comment(vm: &Vm, headless: bool) -> String {
 /// on, or its QMP socket does not answer in [`runtime::PAUSE_WAIT`].
 fn disk_full(vm: &Vm) -> Option<runtime::DiskFull> {
     runtime::disk_full(vm, runtime::PAUSE_WAIT).ok().flatten()
+}
+
+fn incoming_args<'a>(vm: &'a Vm, extra: Option<&str>) -> Result<std::borrow::Cow<'a, [String]>> {
+    if vm.config.profile != Profile::Q35X86_64 {
+        bail!("--incoming requires a q35-x86_64 VM");
+    }
+    match extra {
+        Some(s) => Ok(shlex::split(s)
+            .context("--extra-args: unbalanced quotes")?
+            .into()),
+        None => Ok(vm.config.extra_args.as_slice().into()),
+    }
 }
 
 fn list(json: bool) -> Result<()> {
@@ -1724,6 +1800,9 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
     add("state", runtime::state_line(vm, runtime::pid(vm), full));
     add("kind", c.profile.describe(host).into());
     add("directory", paths::tilde(&vm.dir));
+    if std::env::var_os("REIMS_CTL_INSPECT_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        add("qmp socket", vm.qmp_socket().display().to_string());
+    }
     add("cpus", c.cpus.to_string());
     add("memory", format_mib(c.memory_mib));
     // A disk in the VM's directory by its file name: the directory is the line above.
@@ -3349,6 +3428,56 @@ mod tests {
             Some(Cmd::Set(a)) => *a,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn incoming_start_parses_one_shot_extra_arguments() {
+        let help = Cli::try_parse_from(["ctl", "start", "--help"])
+            .err()
+            .unwrap();
+        assert_eq!(help.exit_code(), 0);
+        assert!(help.to_string().contains("--incoming"));
+        assert!(help.to_string().contains("--extra-args <ARGS>"));
+        let error = Cli::try_parse_from(["ctl", "start", "t", "--incoming-json"])
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let mut vm = crate::qemu::tests::q35_vm();
+        vm.config.extra_args = vec!["-no-reboot".into()];
+        for (args, expected) in [
+            (vec![], vec!["-no-reboot"]),
+            (vec!["--extra-args="], vec![]),
+            (
+                vec!["--extra-args", r#"-drive 'file=D:\VM disks\mac.img'"#],
+                vec!["-drive", r"file=D:\VM disks\mac.img"],
+            ),
+        ] {
+            let cli =
+                Cli::try_parse_from(["ctl", "start", "t", "--incoming"].into_iter().chain(args))
+                    .unwrap();
+            let Some(Cmd::Start {
+                incoming: true,
+                extra_args,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected incoming start")
+            };
+            assert_eq!(
+                incoming_args(&vm, extra_args.as_deref()).unwrap().as_ref(),
+                expected
+            );
+        }
+        assert!(
+            incoming_args(&vm, Some("-drive 'broken"))
+                .unwrap_err()
+                .to_string()
+                .contains("unbalanced quotes")
+        );
     }
 
     /// `start --headless` is the start's alone, off unless given; its help names the viewer, the

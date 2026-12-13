@@ -1271,7 +1271,8 @@ pub(super) fn copy_in(copies: &[CopyUse]) {
         let chunks = reads.chunks(&u.writes, u.copied.len);
         tally.note(
             &u.copied,
-            u.copied.copy_in_use(chunks, u.is_written(), u.copy_in_span()),
+            u.copied
+                .copy_in_use(chunks, u.is_written(), u.copy_in_span()),
             (&clock, at),
         );
     }

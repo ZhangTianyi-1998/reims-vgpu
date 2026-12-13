@@ -6623,6 +6623,25 @@ fn scale_in_120ths(scale: f64) -> u32 {
     scale
 }
 
+/// The effective backing scale reported to the guest in fixed guest mode
+/// (`REIMS_VGPU_WINDOW_FIXED_MODE=1`): the host screen's `scale` scaled by the configured guest
+/// width over the host screen's pixel width (floored at `scale.min(1.0)` so small or upscaled
+/// fixed modes never drop below 1x density), or `scale` where no host screen width is known.
+/// Using the host screen's width instead of the window's transient drawable width preserves
+/// HiDPI density for supersampled fixed modes while keeping `scale_120ths` invariant across
+/// window resizes and fullscreen toggles on the same screen.
+fn fixed_mode_scale(scale: f64, mode_width: u32, host_screen_width: Option<u32>) -> f64 {
+    if !(scale.is_finite() && scale > 0.0) || mode_width == 0 {
+        return scale;
+    }
+    match host_screen_width.filter(|&w| w > 0) {
+        Some(screen_w) => {
+            (scale * (f64::from(mode_width) / f64::from(screen_w))).max(scale.min(1.0))
+        }
+        None => scale,
+    }
+}
+
 /// The display's window as the device's [`Screen`] (the module doc).
 pub(crate) struct WindowScreen {
     /// The window.
@@ -6635,6 +6654,13 @@ pub(crate) struct WindowScreen {
     /// window's rate. A borderless window's is that of the screen it fills
     /// (`Window::filled_screen`), once its OS's side has found it.
     refresh_mhz: u32,
+    /// The pixel width of the host screen it opened on (`HostScreen::pixels.0`), used in fixed
+    /// guest mode (`REIMS_VGPU_WINDOW_FIXED_MODE=1`) for a titled window; a borderless window
+    /// uses the screen it fills (`Window::filled_screen`), once its OS's side has found it.
+    host_screen_width: Option<u32>,
+    /// Whether fixed guest mode (`REIMS_VGPU_WINDOW_FIXED_MODE=1`) decouples the offered mode
+    /// and backing scale from the window's transient drawable size.
+    fixed_mode: bool,
     /// The guest's cursor, as last told.
     cursor: Mutex<CursorState>,
 }
@@ -7107,12 +7133,15 @@ impl WindowScreen {
         }
         // In the crate's tests the display runs at 60 Hz, asking the host for no screen: on Linux
         // the ask starts the windows' UI thread where no attach did.
-        let refresh_mhz = if cfg!(test) {
-            FALLBACK_MODE.refresh_mhz
+        let host_screen = if cfg!(test) {
+            None
         } else {
             reims_vgpu_window::screens::screen_for_port(port)
-                .map_or(FALLBACK_MODE.refresh_mhz, |s| hz_to_mhz(s.refresh_hz))
         };
+        let refresh_mhz = host_screen
+            .as_ref()
+            .map_or(FALLBACK_MODE.refresh_mhz, |s| hz_to_mhz(s.refresh_hz));
+        let host_screen_width = host_screen.map(|s| s.pixels.0).filter(|&w| w > 0);
         // The window draws the guest's cursor's changes at most once a refresh of that screen.
         window.screen_refresh(refresh_mhz);
         let presented = Arc::clone(presented);
@@ -7121,6 +7150,8 @@ impl WindowScreen {
             shown,
             shows_surface: Box::new(move || presented.shows_surface()),
             refresh_mhz,
+            host_screen_width,
+            fixed_mode: reims_vgpu_window::env::settings().fixed_mode,
             cursor: Mutex::new(CursorState {
                 image: false,
                 visible: true,
@@ -7215,7 +7246,7 @@ impl Screen for WindowScreen {
     /// mode, which its smaller modes follow.
     fn mode(&self) -> Mode {
         let drawn = *self.shown.drawable.lock();
-        let fixed = reims_vgpu_window::env::settings().fixed_mode;
+        let fixed = self.fixed_mode;
         let offered = self
             .window
             .offered()
@@ -7235,9 +7266,14 @@ impl Screen for WindowScreen {
         let clamped_w = clamp(width);
         let clamped_h = clamp(height);
         let filled = self.window.filled_screen();
+        let host_screen_width = filled
+            .as_ref()
+            .map(|s| s.pixels.0)
+            .filter(|&w| w > 0)
+            .or(self.host_screen_width);
         let scale_120ths = drawn.map_or(0, |d| {
-            let eff = if fixed && d.pixels.0 > 0 {
-                d.scale * (f64::from(clamped_w) / f64::from(clamp(d.pixels.0)))
+            let eff = if fixed {
+                fixed_mode_scale(d.scale, clamped_w, host_screen_width)
             } else {
                 d.scale
             };

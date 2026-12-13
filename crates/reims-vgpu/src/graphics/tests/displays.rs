@@ -1057,3 +1057,204 @@ fn a_snapshot_check_is_refused_while_a_later_display_is_plugged_in() {
         .count();
     assert_eq!(refused, 1, "{lines:?}");
 }
+
+/// In fixed guest mode (`REIMS_VGPU_WINDOW_FIXED_MODE=1`), `fixed_mode_scale` scales the host
+/// screen's backing scale by the guest mode's width over the host screen's pixel width (floored
+/// at 1x for normal scales, or the host's own scale below 1x), falling back to the host scale
+/// when no screen width is known, and leaving non-positive or non-finite scales at 0.
+#[test]
+fn fixed_mode_scale_uses_host_screen_width_and_stays_bounded() {
+    // 2880x1800 fixed mode on a 2560x1440 @ 150% monitor: 1.5 * (2880 / 2560) = 1.6875 -> 203.
+    assert_eq!(
+        scale_in_120ths(fixed_mode_scale(1.5, 2880, Some(2560))),
+        203
+    );
+    // 5120x2880 HiDPI supersampled onto a 4K @ 125% monitor: 1.25 * (5120 / 3840) = 1.6667 -> 200.
+    assert_eq!(
+        scale_in_120ths(fixed_mode_scale(1.25, 5120, Some(3840))),
+        200
+    );
+    // 2880x1800 supersampled onto a 1080p @ 100% monitor: 1.0 * (2880 / 1920) = 1.5 -> 180.
+    assert_eq!(
+        scale_in_120ths(fixed_mode_scale(1.0, 2880, Some(1920))),
+        180
+    );
+    // 2560x1600 upscaled onto a 4K @ 150% monitor: 1.5 * (2560 / 3840) = 1.0 -> 120.
+    assert_eq!(
+        scale_in_120ths(fixed_mode_scale(1.5, 2560, Some(3840))),
+        120
+    );
+    // Small fixed mode on a 4K @ 100% monitor floors at 1.0x rather than sub-1x density.
+    assert_eq!(
+        scale_in_120ths(fixed_mode_scale(1.0, 1280, Some(3840))),
+        120
+    );
+    // Missing or zero host screen width keeps the host scale unchanged.
+    assert_eq!(scale_in_120ths(fixed_mode_scale(1.5, 2880, None)), 180);
+    assert_eq!(scale_in_120ths(fixed_mode_scale(1.5, 2880, Some(0))), 180);
+    // Invalid or zero scales stay 0.
+    for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            scale_in_120ths(fixed_mode_scale(invalid, 2880, Some(2560))),
+            0
+        );
+    }
+    assert_eq!(scale_in_120ths(fixed_mode_scale(1.5, 0, Some(2560))), 180);
+}
+
+/// A `WindowScreen` constructed directly for tests, independent of the process environment.
+fn test_window_screen(
+    offered: (u16, u16),
+    host_screen_width: Option<u32>,
+    fixed_mode: bool,
+) -> (Arc<Window>, Arc<Shown>, WindowScreen) {
+    let window = Window::new(WindowConfig::default(), 0, "Test Display".into());
+    window.offered_mode(offered.0, offered.1);
+    let shown = Arc::new(Shown::default());
+    let screen = WindowScreen {
+        window: Arc::clone(&window),
+        shown: Arc::clone(&shown),
+        shows_surface: Box::new(|| false),
+        refresh_mhz: FALLBACK_MODE.refresh_mhz,
+        host_screen_width,
+        fixed_mode,
+        cursor: Mutex::new(CursorState {
+            image: false,
+            visible: true,
+            asleep: false,
+            shown: None,
+        }),
+    };
+    (window, shown, screen)
+}
+
+/// Reads the display-0 `(width, height, scale_120ths)` from `GET_DISPLAYS` after the guest took
+/// `DISPLAY_SCALE`, skipping any preceding `DISPLAY_CHANGED` event.
+fn listed_display_0_with_scale(
+    device: &GraphicsDevice<FakePlatform>,
+    guest: &mut Guest,
+) -> (u32, u32, u32) {
+    let ask = RgfxGetDisplays {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_GET_DISPLAYS,
+            size: 0,
+            seqno: 0,
+        },
+    };
+    guest.send(device, ask.as_bytes().to_vec());
+    let bytes = loop {
+        let bytes = guest.event().expect("DISPLAYS");
+        if RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0.r#type == RGFX_EVT_DISPLAYS {
+            break bytes;
+        }
+    };
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    // Header(16) + count(4) + RgfxDisplayEntry(16) = 36: RgfxDisplayScale(8), then modes at 44.
+    (word(44), word(48), word(36))
+}
+
+/// In fixed guest mode, resizing the window or toggling borderless fullscreen on the same host
+/// screen must keep `Mode` (including `scale_120ths`) invariant and emit no `DISPLAY_CHANGED`,
+/// while moving to a screen with a different scale or filled width still notifies the guest.
+#[test]
+fn fixed_mode_resize_and_fullscreen_do_not_emit_display_changed() {
+    let (device, _platform) = windowed();
+    let (window, shown, screen) = test_window_screen((2880, 1800), Some(2560), true);
+    let screen = Arc::new(screen);
+    device.plugs.slots[0]
+        .slot
+        .swap(Arc::clone(&screen) as Arc<dyn Screen>, &shown);
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        u32::try_from(RGFX_FEATURE_DISPLAY_SCALE >> 32).unwrap(),
+    );
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+
+    // Windowed draw at 1952x1221 on a 2560x1440 @ 150% host screen.
+    *shown.drawable.lock() = Some(Drawable {
+        pixels: (1952, 1221),
+        scale: 1.5,
+    });
+    assert_eq!(
+        listed_display_0_with_scale(&device, &mut guest),
+        (2880, 1800, 203)
+    );
+    assert!(guest.quiet_for(100), "steady before fullscreen toggle");
+
+    // Toggling fullscreen (2560x1440), shrinking (1280x800), and returning to windowed (1952x1221)
+    // on the same host screen must not alter the offered mode or emit DISPLAY_CHANGED.
+    for pixels in [(2560, 1440), (1280, 800), (1952, 1221)] {
+        *shown.drawable.lock() = Some(Drawable { pixels, scale: 1.5 });
+        let mode = screen.mode();
+        assert_eq!(
+            (mode.width, mode.height, mode.scale_120ths),
+            (2880, 1800, 203),
+            "drawable {pixels:?}"
+        );
+        assert!(
+            guest.quiet_for(100),
+            "fixed mode emitted DISPLAY_CHANGED after drawable resize to {pixels:?}"
+        );
+    }
+
+    // Moving to a monitor with a different host scale (2.0x) still updates scale_120ths and
+    // notifies the guest once.
+    *shown.drawable.lock() = Some(Drawable {
+        pixels: (2560, 1440),
+        scale: 2.0,
+    });
+    let changed = RgfxDisplayChanged::read_from_bytes(&guest.event().unwrap()).unwrap();
+    assert_eq!(
+        (changed.header.r#type, changed.display),
+        (RGFX_EVT_DISPLAY_CHANGED, 0)
+    );
+    assert_eq!(
+        listed_display_0_with_scale(&device, &mut guest),
+        (2880, 1800, 270)
+    );
+
+    // For a borderless window, `filled_screen`'s pixel width overrides the initial screen width.
+    window.fills(Some(reims_vgpu_window::HostScreen {
+        id: 2,
+        pixels: (3840, 2160),
+        scale: 1.5,
+        refresh_hz: 60.0,
+        rates_hz: vec![60.0],
+    }));
+    *shown.drawable.lock() = Some(Drawable {
+        pixels: (3840, 2160),
+        scale: 1.5,
+    });
+    let mode = screen.mode();
+    assert_eq!(
+        (mode.width, mode.height, mode.scale_120ths),
+        (2880, 1800, 135)
+    );
+}
+
+/// With fixed guest mode off, `WindowScreen::mode` continues to follow the window's drawable
+/// pixels and report the host screen's raw backing scale.
+#[test]
+fn non_fixed_mode_still_follows_window_pixels_and_host_scale() {
+    let (_window, shown, screen) = test_window_screen((2880, 1800), Some(2560), false);
+    *shown.drawable.lock() = Some(Drawable {
+        pixels: (1952, 1221),
+        scale: 1.5,
+    });
+    let windowed = screen.mode();
+    assert_eq!(
+        (windowed.width, windowed.height, windowed.scale_120ths),
+        (1952, 1220, 180)
+    );
+
+    *shown.drawable.lock() = Some(Drawable {
+        pixels: (2560, 1440),
+        scale: 1.5,
+    });
+    let fullscreen = screen.mode();
+    assert_eq!(
+        (fullscreen.width, fullscreen.height, fullscreen.scale_120ths),
+        (2560, 1440, 180)
+    );
+}

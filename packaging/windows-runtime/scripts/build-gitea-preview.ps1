@@ -272,8 +272,10 @@ $utilMirrorReady = Sync-SourceMirror -MirrorDir $utilMirror -RemoteUrl $pins.Uti
 $metalMirror = if ($sourceCacheRoot) { Join-Path $sourceCacheRoot 'metal2vulkan.git' } else { '' }
 $metalMirrorReady = Sync-SourceMirror -MirrorDir $metalMirror -RemoteUrl $pins.Metal.Url -Commit $pins.Metal.Rev
 
-Checkout-Commit $utilRepo $pins.Util.Url $pins.Util.Rev (if ($utilMirrorReady) { $utilMirror } else { '' })
-Checkout-Commit $metalRepo $pins.Metal.Url $pins.Metal.Rev (if ($metalMirrorReady) { $metalMirror } else { '' })
+$utilCheckoutMirror = if ($utilMirrorReady) { $utilMirror } else { '' }
+$metalCheckoutMirror = if ($metalMirrorReady) { $metalMirror } else { '' }
+Checkout-Commit $utilRepo $pins.Util.Url $pins.Util.Rev $utilCheckoutMirror
+Checkout-Commit $metalRepo $pins.Metal.Url $pins.Metal.Rev $metalCheckoutMirror
 
 $patchResult = Join-Path $BuildRoot 'patches.json'
 $patchArguments = @(

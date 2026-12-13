@@ -24,7 +24,9 @@
 #import <objc/runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <map>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -235,6 +237,41 @@ bool rgfxIsBlockOrSubsampled(MTLPixelFormat f)
 struct RgfxCopyShape {
 	uint64_t rowBytes, rows, images;
 };
+
+// Allocate only the pages written: a small buffer's texture may start far beyond its end.
+struct RgfxCpuTail {
+	static constexpr uint64_t pageSize = 4096;
+	std::map<uint64_t, std::array<uint8_t, pageSize>> pages;
+
+	void copy(uint64_t pos, uint8_t *bytes, uint64_t size, bool toBytes)
+	{
+		while (size) {
+			const uint64_t page = pos / pageSize, offset = pos % pageSize;
+			const uint64_t count = std::min(size, pageSize - offset);
+			if (!toBytes) {
+				std::memcpy(pages[page].data() + offset, bytes, count);
+			} else if (const auto it = pages.find(page); it != pages.end()) {
+				std::memcpy(bytes, it->second.data() + offset, count);
+			} else {
+				std::memset(bytes, 0, count);
+			}
+			bytes += count;
+			pos += count;
+			size -= count;
+		}
+	}
+};
+
+enum class RgfxBlitResult { copied, failed, noCommandBuffer, invalidBufferTexture };
+
+RgfxBlitResult rgfxBlitResult(id<MTLCommandBuffer> cb, bool bufferLevel)
+{
+	if (cb.status == MTLCommandBufferStatusCompleted)
+		return RgfxBlitResult::copied;
+	if (bufferLevel && cb.error.code == MTLCommandBufferErrorInvalidResource)
+		return RgfxBlitResult::invalidBufferTexture;
+	return RgfxBlitResult::failed;
+}
 
 // The shape of a CPU copy of `region` of a texture in `format`; false where the format is not
 // sized here or the region is empty.
@@ -1242,6 +1279,8 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	id<MTLBuffer> _buffer;
 	uint64_t _bufferOffset;
 	uint64_t _bufferBytesPerRow;
+	// CPU copies over an invalid buffer texture share this tail through their parent.
+	std::unique_ptr<RgfxCpuTail> _cpuTail;
 	// A view's texture (kept), and the level and slice of it the view starts at; nil and 0 for
 	// a texture that is no view.
 	RgfxTexture *_parent;
@@ -1257,12 +1296,12 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	// A shared texture's (sharedTextureWithDescriptor:, textureFromSharedHandle:): the kext's
 	// calls, borrowed from the device as the serializer is; its token, made at its first handle,
 	// or the handle's for one opened, kept while the texture lives; and whether the kext named the
-	// texture by it, under _shareLock once made (a lock of the texture's own: an app may hold the
+	// texture by it, under _backingLock once made (a lock of the texture's own: an app may hold the
 	// texture's runtime lock, tests/bundle_sync_check.sh). Null and NO for any other texture.
 	const RgfxTextureShareLink *_share;
 	IOSurfaceRef _shareToken;
 	BOOL _shareNamed;
-	std::mutex _shareLock;
+	std::mutex _backingLock;
 }
 
 namespace {
@@ -1648,7 +1687,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 {
 	if (_share == nullptr)
 		return nullptr;
-	std::lock_guard<std::mutex> hold(_shareLock);
+	std::lock_guard<std::mutex> hold(_backingLock);
 	if (_shareNamed)
 		return _shareToken;
 	if (_shareToken == nullptr)
@@ -2426,10 +2465,10 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 // CPU copy) is copied through a staging buffer of the region's rows, by a blit the call waits
 // for, so the GPU's later work sees what was written and the bytes read are the GPU's.
 //
-// The bytes of a texture over a buffer past the buffer's length are copied so too: the host's
-// platform keeps them in a tail of the texture's own, which every GPU path reads and writes
-// (metal2vulkan's linear_plan.rs, "Length"), and the guest's memory past the buffer is another
-// allocation's, or none. Metal's CPU and GPU paths agree on those bytes inside the buffer's
+// Blit bytes beyond the buffer's length to the texture's own tail. A host that rejects the
+// layout (metal2vulkan's check_over) reports InvalidResource on the blit. CPU copies then use
+// the texture's own rows: the memory after the buffer can belong to another allocation.
+// Metal's CPU and GPU paths agree on those bytes inside the buffer's
 // allocation, the length rounded up to its pages (the Intel 630 and the AMD 5300M under macOS
 // 26.7.1, 4 KiB pages) or to the M3 Max's 16 KiB granule, a small buffer's 128 KiB pool, or a
 // heap's size (macOS 27.0.1): getBytes: reads what a kernel or a blit wrote there, and a kernel
@@ -2439,10 +2478,9 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 // on the Intel), and the AMD's blits of a 2D texture there fail (`oracle_pastlen DEVICE paths`,
 // docs/graphics-kext/dgpu-oracle.md, Q11). The device keeps the M3's one memory everywhere past
 // the length, at the cost of a blit the call waits for, for the bytes past the length alone.
-// A no-copy buffer's bytes past its length are the app's own memory, which Metal's CPU paths
-// reach in place on all three, each dying of SIGBUS where the app's mapping ends: the bundle
-// copies them in place too, except on a zero-row-stride upload, which uses the host's tail for
-// bytes past the declared length. The GPU's paths there use the host's tail.
+// Metal's CPU paths reach a no-copy buffer's bytes in place even past its length. The bundle
+// does so up to the end of a known allocation. Both copy directions use the same tail beyond
+// that bound, whatever stride the caller supplied.
 //
 // Over a Managed buffer, Metal's replaceRegion: reaches the GPU's next read of the texture with
 // no didModifyRange: of the app's (measured on the AMD 5300M, whose Managed buffers are two
@@ -2473,24 +2511,22 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 // row is more than it holds, the most whole blocks of a row; each slice a blit on `queue` the
 // call waits for before the next, so one is in flight at a time and the bytes arrive in the
 // order the caller's rows give them. No slice takes memory: the reserve was made as the device
-// started (RgfxCopyReserve). Slow only there: a commit and a wait a slice. NO where a slice's
-// command buffer is not made or the device fails its blit, logged once, as the one blit's are.
-- (BOOL)rgfxCopyRegionInSlices:(MTLRegion)region
-                   mipmapLevel:(NSUInteger)level
-                         slice:(NSUInteger)slice
-                         shape:(RgfxCopyShape)shape
-                         bytes:(uint8_t *)caller
-                   bytesPerRow:(uint64_t)bytesPerRow
-                    imageBytes:(uint64_t)imageBytes
-                       toBytes:(BOOL)toBytes
-                       staging:(uint64_t)staging
-                        device:(id<RgfxCopyReserving>)device
-                         queue:(id<MTLCommandQueue>)queue
+// started (RgfxCopyReserve). Each slice waits for its own blit and reports its failure.
+- (RgfxBlitResult)rgfxCopyRegionInSlices:(MTLRegion)region
+                             mipmapLevel:(NSUInteger)level
+                                   slice:(NSUInteger)slice
+                                   shape:(RgfxCopyShape)shape
+                                   bytes:(uint8_t *)caller
+                             bytesPerRow:(uint64_t)bytesPerRow
+                              imageBytes:(uint64_t)imageBytes
+                                 toBytes:(BOOL)toBytes
+                                 staging:(uint64_t)staging
+                                  device:(id<RgfxCopyReserving>)device
+                                   queue:(id<MTLCommandQueue>)queue
 {
 	const RgfxBlockShape b = rgfxBlockShapeOf(self.pixelFormat);
 	const uint64_t rowBlocks = shape.rowBytes / b.bytes;
-	enum Failed { kNone, kNoCommandBuffer, kBlitFailed };
-	auto copySlices = [&](id<MTLBuffer> reserve, uint8_t *held, uint64_t size) -> Failed {
+	auto copySlices = [&](id<MTLBuffer> reserve, uint8_t *held, uint64_t size) {
 		// The blocks of a row a slice takes, and its rows.
 		const uint64_t cols = std::min<uint64_t>(rowBlocks, size / b.bytes);
 		const uint64_t rows = cols < rowBlocks ? 1 : std::max<uint64_t>(1, size / shape.rowBytes);
@@ -2519,7 +2555,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 					id<MTLCommandBuffer> cb = [queue commandBuffer];
 					id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 					if (blit == nil)
-						return kNoCommandBuffer;
+						return RgfxBlitResult::noCommandBuffer;
 					if (toBytes) {
 						[blit copyFromTexture:self
 						                 sourceSlice:slice
@@ -2544,8 +2580,9 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 					[blit endEncoding];
 					[cb commit];
 					[cb waitUntilCompleted];
-					if (cb.status != MTLCommandBufferStatusCompleted)
-						return kBlitFailed;
+					const auto result = rgfxBlitResult(cb, _buffer && level == 0);
+					if (result != RgfxBlitResult::copied)
+						return result;
 					if (toBytes) {
 						for (uint64_t r = 0; r < n; r++)
 							std::memcpy(at + r * bytesPerRow, held + r * pieceRow, pieceRow);
@@ -2553,37 +2590,36 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 				}
 			}
 		}
-		return kNone;
+		return RgfxBlitResult::copied;
 	};
-	__block Failed failed = kNone;
+	__block RgfxBlitResult result = RgfxBlitResult::failed;
 	[device rgfxUseCopyReserveFor:staging
 	                         body:^(id<MTLBuffer> reserve, uint8_t *held, uint64_t size) {
-		                         failed = copySlices(reserve, held, size);
+		                         result = copySlices(reserve, held, size);
 	                         }];
-	if (failed == kNoCommandBuffer) {
+	if (result == RgfxBlitResult::noCommandBuffer) {
 		static std::atomic<bool> logged{false};
 		rgfxNoteCopyRefused(logged, @"no command buffer for a slice of a CPU copy", self);
-	} else if (failed == kBlitFailed) {
+	} else if (result == RgfxBlitResult::failed) {
 		static std::atomic<bool> logged{false};
 		rgfxNoteCopyRefused(logged, @"the device failed a slice of a CPU copy's blit", self);
 	}
-	return failed == kNone;
+	return result;
 }
 
 // Copies `region` (of shape `shape`) of `level` and `slice` between the texture and the
 // caller's `caller`, rows `bytesPerRow` apart and images `imageBytes` apart, through a staging
 // buffer of the region's rows, packed, by a blit on the device's copy queue that the call waits
 // for: out of the texture when `toBytes`, else into it. Where the Shared pool refuses the staging
-// buffer, through the device's reserve in slices (rgfxCopyRegionInSlices:). NO where no command
-// buffer is made or the device fails the blit, each logged once, having copied nothing out.
-- (BOOL)rgfxCopyRegionByBlit:(MTLRegion)region
-                 mipmapLevel:(NSUInteger)level
-                       slice:(NSUInteger)slice
-                       shape:(RgfxCopyShape)shape
-                       bytes:(uint8_t *)caller
-                 bytesPerRow:(uint64_t)bytesPerRow
-                  imageBytes:(uint64_t)imageBytes
-                     toBytes:(BOOL)toBytes
+// buffer, through the device's reserve in slices (rgfxCopyRegionInSlices:).
+- (RgfxBlitResult)rgfxCopyRegionByBlit:(MTLRegion)region
+                           mipmapLevel:(NSUInteger)level
+                                 slice:(NSUInteger)slice
+                                 shape:(RgfxCopyShape)shape
+                                 bytes:(uint8_t *)caller
+                           bytesPerRow:(uint64_t)bytesPerRow
+                            imageBytes:(uint64_t)imageBytes
+                               toBytes:(BOOL)toBytes
 {
 	auto copyRows = [&](uint8_t *dst, uint64_t dstRow, uint64_t dstImage, const uint8_t *src,
 	                    uint64_t srcRow, uint64_t srcImage) {
@@ -2625,7 +2661,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 		static std::atomic<bool> logged{false};
 		rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
 		[blit endEncoding];
-		return NO;
+		return RgfxBlitResult::failed;
 	}
 	if (toBytes) {
 		[blit copyFromTexture:self
@@ -2652,15 +2688,14 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	[blit endEncoding];
 	[cb commit];
 	[cb waitUntilCompleted];
-	if (cb.status != MTLCommandBufferStatusCompleted) {
+	const auto result = rgfxBlitResult(cb, _buffer && level == 0);
+	if (result == RgfxBlitResult::failed) {
 		static std::atomic<bool> logged{false};
 		rgfxNoteCopyRefused(logged, @"the device failed a CPU copy's blit", self);
-		return NO;
 	}
-	if (toBytes) {
+	if (toBytes && result == RgfxBlitResult::copied)
 		copyRows(caller, bytesPerRow, imageBytes, staged, shape.rowBytes, stageImage);
-	}
-	return YES;
+	return result;
 }
 
 // Copies `region` of `level` and `slice` between the texture and the caller's `bytes`, rows
@@ -2684,7 +2719,6 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	uint64_t width = std::max<uint64_t>(1, _desc.width >> level);
 	uint64_t height = std::max<uint64_t>(1, _desc.height >> level);
 	uint64_t depth = std::max<uint64_t>(1, _desc.depth >> level);
-	const bool zeroRowUpload = bytesPerRow == 0 && !toBytes;
 	if (bytesPerRow == 0 && shape.rows == 1 && shape.images == 1) {
 		const MTLTextureType type = self.textureType;
 		// Upload staging holds one sample per texel and its blit selects no depth/stencil plane.
@@ -2722,22 +2756,20 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 			                    self);
 			return;
 		}
-		// The region's first byte in the buffer, and each row's bytes there that lie inside the
-		// buffer's length, which the CPU copies in place (the no-copy exception is described
-		// above). Rows from `past` on run past the length; their bytes past it are the
-		// host's tail's, which a blit reaches (above). Every row after the first of those lies
-		// wholly past the length, as rows are no closer together than their bytes.
+		// The CPU copies each row's prefix in place. A blit reaches the rest of the first
+		// row crossing the limit and every row after it.
 		const uint64_t first = _bufferOffset + slice * [self rgfxBufferSlicePitch] +
 		                       region.origin.y / b.height * _bufferBytesPerRow +
 		                       region.origin.x / b.width * b.bytes;
 		const uint64_t length = [_buffer length];
-		const bool overCaller = !zeroRowUpload && [_buffer isKindOfClass:[RgfxBuffer class]] &&
-		                        [(RgfxBuffer *)_buffer rgfxOverCallerBytes];
+		const uint64_t limit = [_buffer isKindOfClass:[RgfxBuffer class]]
+		                           ? [(RgfxBuffer *)_buffer rgfxTextureCopyLengthForWrite:!toBytes]
+		                           : length;
+		if (limit == 0)
+			return;
 		auto inside = [&](uint64_t r) -> uint64_t {
 			const uint64_t start = first + r * _bufferBytesPerRow;
-			if (overCaller)
-				return shape.rowBytes;
-			return start >= length ? 0 : std::min<uint64_t>(shape.rowBytes, length - start);
+			return start >= limit ? 0 : std::min(shape.rowBytes, limit - start);
 		};
 		uint64_t past = 0;
 		while (past < shape.rows && inside(past) == shape.rowBytes)
@@ -2762,44 +2794,47 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 			const uint64_t span = (shape.rows - 1) * _bufferBytesPerRow + shape.rowBytes;
 			[_buffer didModifyRange:NSMakeRange(first, std::min(span, length - first))];
 		}
-		if (past < shape.rows) {
-			// The rows from `past` on, by a blit of the texture: in the host's tail past the
-			// length, and over the buffer's bytes inside it, which the in-place copy above read
-			// or wrote alike.
+		// A buffer texture and a shared texture are disjoint. Use the backing lock for
+		// the CPU tail too, keeping it off the command queue and its completion wait.
+		auto copyCpuTail = [&](bool refused) {
+			std::lock_guard<std::mutex> hold(_backingLock);
+			if (!_cpuTail) {
+				if (!refused)
+					return false;
+				_cpuTail = std::make_unique<RgfxCpuTail>();
+			}
+			for (uint64_t r = past; r < shape.rows; r++) {
+				const uint64_t n = inside(r);
+				_cpuTail->copy(first + r * _bufferBytesPerRow + n, caller + r * bytesPerRow + n,
+				               shape.rowBytes - n, toBytes);
+			}
+			return true;
+		};
+		if (past < shape.rows && !copyCpuTail(false)) {
+			// Blit whole rows even if the boundary cuts through a texel.
 			MTLRegion rest = region;
 			rest.origin.y += past * b.height;
 			rest.size.height -= std::min<NSUInteger>(rest.size.height, past * b.height);
 			RgfxCopyShape restShape = shape;
 			restShape.rows = shape.rows - past;
-			uint8_t *restBytes = caller + past * bytesPerRow;
-			if (!toBytes) {
-				(void)[self rgfxCopyRegionByBlit:rest
-				                     mipmapLevel:level
-				                           slice:slice
-				                           shape:restShape
-				                           bytes:restBytes
-				                     bytesPerRow:bytesPerRow
-				                      imageBytes:imageBytes
-				                         toBytes:NO];
-			} else {
-				// Read into a copy of the rows, of which the bytes past the length alone are
-				// taken: those inside it stay as the CPU read them in place, a Managed buffer's
-				// CPU copy's.
-				std::vector<uint8_t> read(restShape.rows * shape.rowBytes);
-				if ([self rgfxCopyRegionByBlit:rest
-				                   mipmapLevel:level
-				                         slice:slice
-				                         shape:restShape
-				                         bytes:read.data()
-				                   bytesPerRow:shape.rowBytes
-				                    imageBytes:read.size()
-				                       toBytes:YES]) {
-					for (uint64_t r = past; r < shape.rows; r++) {
-						const uint64_t n = inside(r);
-						std::memcpy(caller + r * bytesPerRow + n,
-						            read.data() + (r - past) * shape.rowBytes + n,
-						            shape.rowBytes - n);
-					}
+			std::vector<uint8_t> read(toBytes ? restShape.rows * shape.rowBytes : 0);
+			uint8_t *restBytes = toBytes ? read.data() : caller + past * bytesPerRow;
+			const auto result = [self rgfxCopyRegionByBlit:rest
+			                                   mipmapLevel:level
+			                                         slice:slice
+			                                         shape:restShape
+			                                         bytes:restBytes
+			                                   bytesPerRow:toBytes ? shape.rowBytes : bytesPerRow
+			                                    imageBytes:toBytes ? read.size() : imageBytes
+			                                       toBytes:toBytes];
+			if (result == RgfxBlitResult::invalidBufferTexture) {
+				copyCpuTail(true);
+			} else if (toBytes && result == RgfxBlitResult::copied) {
+				// Keep the prefix the CPU read in place, including a Managed buffer's CPU copy.
+				for (uint64_t r = past; r < shape.rows; r++) {
+					const uint64_t n = inside(r);
+					std::memcpy(caller + r * bytesPerRow + n,
+					            read.data() + (r - past) * shape.rowBytes + n, shape.rowBytes - n);
 				}
 			}
 		}

@@ -69,6 +69,9 @@ const RENAMED: &str = ".rvg";
 pub fn cargo_args(o: &Options) -> Vec<String> {
     let mut args = vec!["rustc".to_owned()];
     args.extend(c_api_args(o));
+    if o.windows_qsv {
+        args.extend(strs(&["--features", "reims-vgpu/windows-qsv"]));
+    }
     args.extend(strs(&[
         "--target",
         TARGET,
@@ -113,6 +116,9 @@ pub fn dist(tools: &mut dyn Tools, o: &Options, target_dir: &Path, header: &Path
 pub fn helper_build_args(o: &Options) -> Vec<String> {
     let mut args = vec!["build".to_owned()];
     args.extend(helper_args(o));
+    if o.windows_qsv {
+        args.extend(strs(&["--features", "reims-vgpu/windows-qsv"]));
+    }
     args.extend(strs(&["--target", TARGET]));
     args
 }
@@ -275,6 +281,21 @@ mod tests {
              --target x86_64-pc-windows-gnullvm --crate-type staticlib \
              -- --print native-static-libs"
         );
+    }
+
+    #[test]
+    fn qsv_is_opt_in_for_both_the_archive_and_helper() {
+        for (args, expected) in [(&[][..], false), (&["--windows-qsv"][..], true)] {
+            let o = options(args, Path::new("t"));
+            for command in [cargo_args(&o), static_libs_args(&o), helper_build_args(&o)] {
+                assert_eq!(
+                    command
+                        .windows(2)
+                        .any(|a| a == ["--features", "reims-vgpu/windows-qsv"]),
+                    expected
+                );
+            }
+        }
     }
 
     /// The JSON build is the same build, so Cargo finds it fresh

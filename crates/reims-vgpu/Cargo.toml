@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+windows-qsv = ["dep:cc", "reims-vgpu-video/windows-qsv"]
 default = ["macos-sdl"]
 # SDL3's window on macOS, the window crate's `macos-sdl`, which `REIMS_VGPU_WINDOW_IMPL=sdl` opens
 # in place of AppKit's. Without it the macOS library has no SDL, and its windows are AppKit's.
@@ -19,6 +20,9 @@ testkit = ["reims-vgpu-vulkan/testkit", "reims-vgpu-video/testkit"]
 # Kept for the builds that name it (`--features vulkan`): the Vulkan platform is the library's only
 # one, everywhere, so the feature changes nothing.
 vulkan = []
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dependencies]
 reims-vgpu-window.workspace = true

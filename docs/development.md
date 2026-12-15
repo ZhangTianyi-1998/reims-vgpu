@@ -66,6 +66,23 @@ assets/readme/              the README's screenshots
 LICENSE                     the license, and LICENSES/ its texts (README.md, License)
 ```
 
+## Intel H.264 encoding on Windows
+
+In CLANG64, set `VPL_INCLUDE_DIR` to the directory containing
+`vpl/mfxvideo.h` (the oneVPL 2.15 headers were used here). Run
+`cargo xtask dist --windows-qsv` and link QEMU against that distribution.
+The default distribution does not need the headers. The optional build
+loads the system oneVPL dispatcher at run time and advertises H.264 only
+after a hardware IDR on the selected Intel adapter. The input is staged
+NV12. The guest supplies a QP for each picture and receives I and P
+pictures in display order. This does not add Apple's low-latency rate
+control mode.
+
+On an Intel Windows host with vaon12 and the oneVPL GPU runtime, run
+`cargo test -p reims-vgpu --features testkit,windows-qsv qsv_encodes_on_the_selected_adapter -- --ignored`.
+The hardware test requires an encoder. Ordinary decoder tests can run
+without one.
+
 ## Testing
 
 - **`cargo xtask check`** runs the lints, rustfmt, clippy and every unit test. Run it once before a

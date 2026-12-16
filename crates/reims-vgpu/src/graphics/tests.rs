@@ -17136,6 +17136,46 @@ fn a_snapshot_save_leaves_the_device_s_quiesce_as_it_found_it() {
     assert!(!device.device.is_quiesced());
 }
 
+/// A GPU command whose handlers have yet to finish prevents both a save and a restore.
+/// A refused save resumes the source, while a restore already replaying keeps the target paused.
+#[test]
+fn a_snapshot_refuses_unsettled_work_before_copying_bytes() {
+    use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+
+    let raised = Arc::new(AtomicU32::new(0));
+    let bytes = headless(&raised).snapshot_save().unwrap();
+    for loading in [false, true] {
+        let (device, platform) = headless_on(&raised);
+        let world = platform.world();
+        world.hold_settles();
+        let queue = platform.device().new_command_queue().unwrap();
+        let cb = queue.command_buffer(OnFault::Die).unwrap().unwrap();
+        cb.commit(OnFault::Die).unwrap();
+
+        let snapshot = std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                if loading {
+                    device.snapshot_load(&bytes)
+                } else {
+                    device.snapshot_save().map(drop)
+                }
+            });
+            assert!(eventually(
+                || world.settle_waits().0 != 0 || job.is_finished()
+            ));
+            world.clock.advance(SNAPSHOT_GPU_BOUND);
+            job.join().unwrap()
+        });
+        assert_eq!(snapshot, Err(Error::HostResources));
+        assert_eq!(world.settles_asked(), 1);
+        assert_eq!(device.device.is_quiesced(), loading);
+        assert_eq!(world.complete_all(CompleteOn::Caller), 1);
+        if !loading {
+            assert!(device.snapshot_save().is_ok());
+        }
+    }
+}
+
 /// A snapshot's save records live guest GPU objects via LiveLog and leaves the device's quiesce
 /// state as it found it; a fresh device restores those objects via `snapshot_load`.
 #[test]

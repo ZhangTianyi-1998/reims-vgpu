@@ -1140,13 +1140,13 @@ impl std::fmt::Display for SnapshotRefusal {
 /// ([`QuiesceRefused`]).
 const QUIESCE_WITHIN: Duration = Duration::from_secs(5);
 
-/// Why [`Device::quiesce`] refused: the device's work under way, ring 0's take or a job of one
-/// of ring 0's lanes, did not end within its bound, 5 s. A lane's job may wait for a lock the
+/// Why [`Device::quiesce`] refused: a completion still needs posting, or ring 0's take or a job
+/// of one of its lanes did not end within its bound, 5 s. A lane's job may wait for a lock the
 /// host holds while it calls the quiesce (QEMU's BQL, which its [`Host::route_doorbell`] takes),
 /// and would then end only once the quiesce returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuiesceRefused {
-    /// The bound it waited.
+    /// The bound on the wait for ring 0. A completion still held by the host refuses at once.
     pub within: Duration,
 }
 
@@ -1154,7 +1154,7 @@ impl std::fmt::Display for QuiesceRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the device's work under way did not end within {} s",
+            "the device still has completions to post or could not drain ring 0 within {} s",
             self.within.as_secs_f64()
         )
     }
@@ -1843,6 +1843,13 @@ struct Handed {
     /// over after it would never be posted, so it is dropped where it is handed over, and what
     /// follows it run there ([`Shared::close_handed`]).
     closed: bool,
+}
+
+impl Handed {
+    /// A posting thread owns the record it took off the front until it finishes its callback.
+    fn pending(&self) -> bool {
+        self.posting || !self.records.is_empty()
+    }
 }
 
 /// One record handed over ([`Handed`]).
@@ -2633,11 +2640,14 @@ impl Device {
     /// its displays raise no VBLANK, until [`Self::unquiesce`]. What the guest has published by
     /// then is taken on the calling thread, which may raise there, and the device's work under
     /// way, ring 0's take and the lanes' jobs, is waited for, within 5 s: refused past that
-    /// ([`QuiesceRefused`]), the device's quiesce left as the call found it.
+    /// or with a completion still on the host ([`QuiesceRefused`]). A repeated quiesce checks
+    /// for late completions without consuming or posting into rings the host may be copying.
     pub fn quiesce(&self) -> Result<(), QuiesceRefused> {
-        let was_quiesced = self.is_quiesced();
+        if self.is_quiesced() {
+            return self.shared.check_completions();
+        }
         let quiesced = self.shared.quiesce();
-        if quiesced.is_err() && !was_quiesced {
+        if quiesced.is_err() {
             self.shared.unquiesce();
         }
         quiesced
@@ -3250,12 +3260,16 @@ impl Shared {
         let by =
             Some(now_ns().saturating_add(u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)));
         let refused = QuiesceRefused { within };
-        self.quiesced.store(true, Ordering::Release);
+        // Finish a host input post already writing BAR 2 before closing the ring to new ones.
+        {
+            let _ring = self.completion.lock();
+            self.quiesced.store(true, Ordering::Release);
+        }
         self.wake.wake();
-        let active_queues: Vec<Arc<QueueShared>> =
-            { self.queues.lock().by_obj.values().cloned().collect() };
-        for q in &active_queues {
+        self.room.wake();
+        for q in self.queues.lock().by_obj.values() {
             q.wake.wake();
+            q.room.wake();
         }
         drop(self.take_ring0(by).ok_or(refused)?);
         if !self.take_messages(by) || !self.lanes.wait_idle(by) {
@@ -3264,15 +3278,36 @@ impl Shared {
         if self.control_handing.load(Ordering::Acquire) {
             self.post_behind_control_handed(None);
         }
+        // Taking ring 0 can make or end queues.
+        let active_queues: Vec<Arc<QueueShared>> =
+            { self.queues.lock().by_obj.values().cloned().collect() };
         for q in &active_queues {
             let poster = self.queue_poster(q);
-            self.take_queue_messages(q, &poster);
+            self.take_queue_messages(q, &poster, true);
             if q.handing.load(Ordering::Acquire) {
                 self.post_handed(q);
             }
         }
         if !self.lanes.wait_idle(by) {
             return Err(refused);
+        }
+        self.check_completions()
+    }
+
+    /// Only published records travel in BAR 2. The snapshot stores the ring counts but
+    /// carries neither the host's queued records nor the callbacks that follow their posts.
+    fn check_completions(&self) -> Result<(), QuiesceRefused> {
+        if self.control_handed.lock().pending()
+            || self
+                .queues
+                .lock()
+                .by_obj
+                .values()
+                .any(|q| q.handed.lock().pending())
+        {
+            return Err(QuiesceRefused {
+                within: self.quiesce_within(),
+            });
         }
         Ok(())
     }
@@ -4464,6 +4499,9 @@ impl Shared {
             let Some(taking) = self.take_ring0(by) else {
                 return false;
             };
+            if by.is_none() && self.quiesced.load(Ordering::Acquire) {
+                return true;
+            }
             let took = self.take_one(Taker::Control);
             drop(taking);
             if took == Took::Stop {
@@ -4670,16 +4708,17 @@ impl Shared {
     /// behind the answers handed over before it ([`Self::post_unwaiting`]). A post that waited is
     /// told to the host ([`RingDegradation::ControlPostWaited`]).
     fn post_waiting(&self, message: &[u8], epoch: u64) {
-        if self.control_handing.load(Ordering::Acquire)
-            && self.post_behind_control_handed(Some((message, epoch)))
+        if !self.control_handing.load(Ordering::Acquire)
+            && self.post_telling(message, epoch, true, false) != Post::NoRoom
         {
             return;
         }
-        self.post_waiting_now(message, epoch);
+        self.post_behind_control_handed(Some((message, epoch)));
     }
 
-    /// [`Self::post_waiting`] of `message` with no answer handed over before it.
-    fn post_waiting_now(&self, message: &[u8], epoch: u64) {
+    /// [`Self::post_waiting`] of `message` with no answer handed over before it. False when
+    /// the guest cannot free space during a quiesce. The caller keeps the record for resume.
+    fn post_waiting_now(&self, message: &[u8], epoch: u64) -> bool {
         let mut waited_since = None;
         loop {
             let seen = self.room.wakes();
@@ -4687,7 +4726,10 @@ impl Shared {
                 if let Some(since) = waited_since {
                     self.post_waited(since);
                 }
-                return;
+                return true;
+            }
+            if self.quiesced.load(Ordering::Acquire) {
+                return false;
             }
             waited_since.get_or_insert_with(now_ns);
             self.room.wait(seen, self.room_poll());
@@ -4747,6 +4789,20 @@ impl Shared {
             let Some(mut completion) = lock_ring(&self.completion, wait) else {
                 return Post::Busy;
             };
+            // Input can wait for the next refresh. Completions from workers draining for
+            // the snapshot must still reach the guest's ring.
+            if self.quiesced.load(Ordering::Acquire)
+                && let Ok((header, _)) = RgfxMsgHeader::read_from_prefix(message)
+                && matches!(
+                    header.r#type,
+                    RGFX_EVT_POINTER_LOOK
+                        | RGFX_EVT_POINTER_MOTION
+                        | RGFX_EVT_POINTER_OVER
+                        | RGFX_EVT_SCROLL
+                )
+            {
+                return Post::Busy;
+            }
             if self.epoch.load(Ordering::Acquire) != epoch || !self.started() {
                 return Post::Dropped;
             }
@@ -5149,7 +5205,8 @@ impl Shared {
             let Some(mut submit) = self.submit.try_lock() else {
                 return;
             };
-            if !submit.asleep
+            if self.quiesced.load(Ordering::Acquire)
+                || !submit.asleep
                 || !self.started()
                 || submit.broken
                 || self.ending()
@@ -5224,7 +5281,7 @@ impl Shared {
         let Some(mut consuming) = queue.consuming.try_lock() else {
             return;
         };
-        if consuming.is_some() {
+        if consuming.is_some() || self.quiesced.load(Ordering::Acquire) {
             return;
         }
         let Some(mut submit) = queue.submit.try_lock() else {
@@ -5701,7 +5758,7 @@ impl Shared {
                 self.post_handed(queue);
             }
             self.tell_queue_ring(queue);
-            self.take_queue_messages(queue, poster);
+            self.take_queue_messages(queue, poster, false);
             let idle = {
                 let submit = queue.submit.lock();
                 if !self.started() || submit.broken || queue.ended() {
@@ -5749,7 +5806,12 @@ impl Shared {
     /// the ring held and handed over with only the queue's `consuming` held, which the host may
     /// let go once a `COMMAND_BUFFER` is begun ([`QueueClaim`]); the completion the host owes is
     /// posted onto the queue's completion ring through `poster`, from the GPU's thread.
-    fn take_queue_messages(&self, queue: &Arc<QueueShared>, poster: &CompletionPoster) {
+    fn take_queue_messages(
+        &self,
+        queue: &Arc<QueueShared>,
+        poster: &CompletionPoster,
+        quiescing: bool,
+    ) {
         let mut consuming = queue.consuming.lock();
         // Where the guest stamps its buffers ([`guest_times`]): when this thread came back to the
         // ring after the buffer it handed over before, on the host's clock; 0 before its first.
@@ -5757,6 +5819,9 @@ impl Shared {
         let timed = trip::on();
         let mut ring_free_ns = 0;
         loop {
+            if !quiescing && self.quiesced.load(Ordering::Acquire) {
+                return;
+            }
             let (next, room, taken_ns) = {
                 let mut submit = queue.submit.lock();
                 if !self.started() || submit.broken || self.ending() || queue.ended() {
@@ -6131,17 +6196,40 @@ impl Shared {
     /// Behind records handed over before it, it is handed over too, posted in its turn
     /// ([`Self::post_behind_handed`]), and waits for nothing.
     fn post_queue_waiting(&self, queue: &QueueShared, message: &[u8], epoch: u64) {
-        if queue.handing.load(Ordering::Acquire) && self.post_behind_handed(queue, message, epoch) {
+        if !queue.handing.load(Ordering::Acquire)
+            && self.post_queue(queue, message, epoch) != Post::NoRoom
+        {
             return;
         }
-        self.post_queue_now(queue, message, epoch);
+        if self.post_behind_handed(queue, message, epoch) {
+            return;
+        }
+        let posted = self.post_queue_now(queue, message, epoch);
+        let mut handed = queue.handed.lock();
+        if !posted && !handed.closed {
+            handed.records.push_front(HandedRecord {
+                message: message.to_vec(),
+                epoch,
+                at: 0,
+                then: None,
+                no_room_since: 0,
+                trip_from: 0,
+            });
+        }
+        handed.posting = false;
+        if handed.records.is_empty() {
+            queue.handing.store(false, Ordering::Release);
+        } else {
+            drop(handed);
+            queue.wake.wake();
+        }
     }
 
     /// [`Self::post_queue_waiting`] of `message` with no record handed over before it. A full
     /// spell of the ring is told at its first post that found no room, and each post that
     /// waited once it goes on ([`RingDegradation::QueueRingFull`],
     /// [`RingDegradation::QueuePostWaited`]).
-    fn post_queue_now(&self, queue: &QueueShared, message: &[u8], epoch: u64) {
+    fn post_queue_now(&self, queue: &QueueShared, message: &[u8], epoch: u64) -> bool {
         let mut waited_since = None;
         loop {
             let seen = queue.room.wakes();
@@ -6152,7 +6240,10 @@ impl Shared {
                 if let Some(since) = waited_since {
                     self.queue_post_waited(queue, since);
                 }
-                return;
+                return true;
+            }
+            if self.quiesced.load(Ordering::Acquire) {
+                return false;
             }
             if waited_since.is_none() {
                 waited_since = Some(now_ns());
@@ -6687,14 +6778,11 @@ impl Shared {
 
     /// [`Self::post_behind_handed`] on the control completion ring: `message` (where given)
     /// joins the answers handed over where a thread is posting them; else this thread posts them,
-    /// oldest first, then it, waiting for room. False, with nothing done, where none is held.
-    fn post_behind_control_handed(&self, message: Option<(&[u8], u64)>) -> bool {
+    /// oldest first, then it. The first waiter owns the hand-over until it posts or
+    /// returns the head on quiesce, so two threads cannot both put a record back first.
+    fn post_behind_control_handed(&self, message: Option<(&[u8], u64)>) {
         {
             let mut handed = self.control_handed.lock();
-            if handed.records.is_empty() && !handed.posting {
-                self.control_handing.store(false, Ordering::Release);
-                return false;
-            }
             if let Some((message, epoch)) = message {
                 handed.records.push_back(HandedRecord {
                     message: message.to_vec(),
@@ -6704,9 +6792,10 @@ impl Shared {
                     no_room_since: 0,
                     trip_from: 0,
                 });
+                self.control_handing.store(true, Ordering::Release);
             }
-            if handed.posting {
-                return true;
+            if handed.posting || handed.records.is_empty() {
+                return;
             }
             handed.posting = true;
         }
@@ -6718,11 +6807,18 @@ impl Shared {
                     None => {
                         handed.posting = false;
                         self.control_handing.store(false, Ordering::Release);
-                        return true;
+                        return;
                     }
                 }
             };
-            self.post_waiting_now(&record.message, record.epoch);
+            if !self.post_waiting_now(&record.message, record.epoch) {
+                let mut handed = self.control_handed.lock();
+                handed.records.push_front(record);
+                handed.posting = false;
+                drop(handed);
+                self.wake.wake();
+                return;
+            }
         }
     }
 
@@ -6832,13 +6928,16 @@ impl Shared {
 
     /// Hands `message` over behind the records handed over on `queue`'s ring, for a post that
     /// may wait, and posts as many of them as the ring takes now, in order, waking the service
-    /// thread for the rest. False, with nothing done, where none is held any more: the caller
-    /// posts it at once.
+    /// thread for the rest. False where the caller is first and now owns the wait for room.
     fn post_behind_handed(&self, queue: &QueueShared, message: &[u8], epoch: u64) -> bool {
         {
             let mut handed = queue.handed.lock();
-            if handed.records.is_empty() && !handed.posting {
-                queue.handing.store(false, Ordering::Release);
+            if handed.closed {
+                return true;
+            }
+            if !handed.pending() {
+                handed.posting = true;
+                queue.handing.store(true, Ordering::Release);
                 return false;
             }
             handed.records.push_back(HandedRecord {

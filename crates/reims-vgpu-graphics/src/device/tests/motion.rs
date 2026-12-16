@@ -493,6 +493,27 @@ fn scrolling_goes_to_the_devices_the_guest_names() {
     assert!(rig.quiet_for(100));
 }
 
+/// A wheel event after the host starts copying BAR 2 cannot advance the
+/// producer count saved later with the device. On resume it can be posted.
+#[test]
+fn scrolling_does_not_move_the_frozen_control_ring() {
+    let mut rig = motion_rig(1);
+    take_and_start(&rig, RGFX_FEATURE_POINTER_MOTION);
+    moved(&mut rig, scroll_devices(RGFX_SCROLL_DEVICE_WHEEL));
+    rig.device.quiesce().unwrap();
+    let before = rig.device.export_snapshot().control_completion_count;
+    assert!(rig.device.pointer_link().scroll((1, 0), false));
+    rig.device.quiesce().unwrap();
+    assert_eq!(
+        rig.device.export_snapshot().control_completion_count,
+        before
+    );
+    assert!(rig.event_now().is_none());
+    rig.device.unquiesce();
+    rig.refresh();
+    assert_eq!(scrolled(&mut rig), (1, 0, 0, 0));
+}
+
 /// A guest with a mouse and no precise device gets a precise device's distance as notches, one
 /// per 10 points (a line of SDL's) each way, the rest counted on and counted afresh where the
 /// scrolling turns back; a distance of i32's range overruns nothing

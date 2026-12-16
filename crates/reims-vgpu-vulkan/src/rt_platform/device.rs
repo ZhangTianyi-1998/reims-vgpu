@@ -3461,9 +3461,18 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
     }
-    fn wait_idle(&self) {
-        let _ = self.rt().wait_idle(std::time::Duration::from_secs(10));
+
+    fn wait_idle(&self, timeout: std::time::Duration) -> Result<(), &'static str> {
+        match self.rt().wait_idle(timeout) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("GPU idle wait timed out"),
+            Err(why) => {
+                log::error!(target: TARGET, "GPU idle wait failed: {why:?}");
+                Err("GPU idle wait failed")
+            }
+        }
     }
+
     fn event_signaled_value(&self, event: &<RtPlatform as Platform>::Event) -> u64 {
         event.signaled_value()
     }

@@ -165,6 +165,11 @@ VIDEO_OBJ_ARCH = $(VIDEO_SRCS:src/%.cpp=$(BUILD)/obj/$(ARCH)/core/%.o)
 # The whole Metal shell (ObjC++): wrappers + the device. Goes in the bundle. Globbed
 # so each later slice's wrappers + category are picked up with no Makefile edit.
 SHELL_SRCS = $(wildcard src/*.mm)
+ifeq ($(ARCH),x86_64)
+AVC_FRAMEWORKS = -framework CoreMedia -framework VideoToolbox -framework CoreVideo
+else
+SHELL_SRCS := $(filter-out src/RgfxMetalDevice+Realtime.mm,$(SHELL_SRCS))
+endif
 # The NSObject-based wrappers alone: the device shell + its category slices subclass the
 # Apple-private base, so they compile only into the bundle, never the shell unit test.
 WRAP_SRCS  = $(filter-out $(wildcard src/RgfxMetalDevice*.mm),$(wildcard src/*.mm))
@@ -545,7 +550,7 @@ comma := ,
 $(BUNDLEBIN): $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -arch $(ARCH) $(CXXFLAGS) $(OBJCXXFLAGS) $(BUNDLE_LDFLAGS) \
-		-bundle -undefined dynamic_lookup $(FRAMEWORKS) $(PRIVFW) \
+		-bundle -undefined dynamic_lookup $(FRAMEWORKS) $(PRIVFW) $(AVC_FRAMEWORKS) \
 		$(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH) -o $@
 	@echo "$(notdir $@): $$(cat src/*.mm | grep -o 'RGFX_UNSUPPORTED[A-Z_]*(' | wc -l | tr -d ' ')" \
 	      "members marked RGFX_UNSUPPORTED (src/RgfxUnsupported.h)"

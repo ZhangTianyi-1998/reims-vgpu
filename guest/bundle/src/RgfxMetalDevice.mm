@@ -55,6 +55,10 @@
 #include "../../kext/src/RgfxUserClientABI.hpp"
 #include "RgfxDoorbellPage.hpp"
 
+#if defined(__x86_64__)
+void RgfxRegisterRealtimeAVC(const RgfxVideoCaps &caps);
+#endif
+
 // The process's GPU time not yet handed to the kext (RgfxCommandObjects.mm).
 extern std::atomic<uint64_t> gRgfxGpuNsPending;
 
@@ -1448,6 +1452,10 @@ RGFX_LOG_UNRECOGNIZED
 	// where it takes nothing from a full pool, and asked of the host (RgfxCopyReserve).
 	_copyReserve = std::make_unique<RgfxCopyReserve>(_region, _serializer, self, _slabs.get(),
 	                                                 _poolSource.get());
+#if defined(__x86_64__)
+	if (@available(macOS 12.0, *))
+		RgfxRegisterRealtimeAVC(_videoCaps);
+#endif
 	return self;
 }
 

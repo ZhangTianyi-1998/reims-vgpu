@@ -413,6 +413,7 @@ name = "reims-vgpu"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "cc",
  "libc",
  "log",
  "metal2vulkan-runtime",

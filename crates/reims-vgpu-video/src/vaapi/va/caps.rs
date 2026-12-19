@@ -342,9 +342,9 @@ const ASKED_ATTRIBUTES: [ffi::VAConfigAttribType; 18] = [
 /// failed is asked again.
 #[derive(Default)]
 pub(crate) struct Answers {
-    /// `vaQueryConfigProfiles`.
+    /// `vaQueryConfigProfiles`, or the profiles opened directly on Windows.
     profiles: Option<Vec<Profile>>,
-    /// `vaQueryConfigEntrypoints`, by profile.
+    /// Entrypoints by profile, from the same probe.
     entrypoints: HashMap<Profile, Vec<Entrypoint>>,
     /// `vaGetConfigAttributes`' raw value, by pair and attribute.
     attributes: HashMap<(Profile, Entrypoint, ffi::VAConfigAttribType), u32>,
@@ -361,6 +361,37 @@ impl Display {
         self.answers_lock().lock()
     }
 
+    /// Both enumeration calls can probe encoders on vaon12. On Mesa 26.3.1
+    /// and the B390 that leaves every later decode config on the display
+    /// returning VA_STATUS_ERROR_UNSUPPORTED_PROFILE. The Windows device
+    /// only uses VA for decode and processing, so open those pairs directly.
+    #[cfg(all(windows, feature = "windows-qsv"))]
+    fn prime_decode_profiles(&self) {
+        let mut profiles = Vec::new();
+        for profile in [
+            Profile::H264_CONSTRAINED_BASELINE,
+            Profile::H264_MAIN,
+            Profile::H264_HIGH,
+            Profile::HEVC_MAIN,
+            Profile::HEVC_MAIN10,
+            Profile::VP9_PROFILE0,
+            Profile::VP9_PROFILE2,
+            super::AV1_PROFILE0,
+            Profile::NONE,
+        ] {
+            let entrypoint = if profile == Profile::NONE {
+                Entrypoint::VIDEO_PROC
+            } else {
+                Entrypoint::VLD
+            };
+            if self.surface_capabilities(profile, entrypoint).is_ok() {
+                profiles.push(profile);
+                self.answers().entrypoints.insert(profile, vec![entrypoint]);
+            }
+        }
+        self.answers().profiles = Some(profiles);
+    }
+
     /// Asks the driver, on this thread, every query a session may ask
     /// later: the profiles, each one's entrypoints, every pair's
     /// [`ASKED_ATTRIBUTES`] and surface attributes, and the image formats.
@@ -368,6 +399,10 @@ impl Display {
     /// A query that fails here is left to be asked again where it is next
     /// needed, which says why.
     pub(crate) fn prime(&self) {
+        #[cfg(all(windows, feature = "windows-qsv"))]
+        if self.vendor().contains("D3D12 (Intel") {
+            self.prime_decode_profiles();
+        }
         let Ok(profiles) = self.profiles() else {
             return;
         };
@@ -393,7 +428,7 @@ impl Display {
         self.image_format_list().ok();
     }
 
-    /// The profiles the driver reports (`vaQueryConfigProfiles`).
+    /// The profiles the driver reports, probed directly on Intel VA-on-D3D12.
     pub fn profiles(&self) -> Result<Vec<Profile>, Error> {
         if let Some(list) = self.answers().profiles.clone() {
             return Ok(list);
@@ -419,8 +454,16 @@ impl Display {
 
     /// The entrypoints the driver has for `profile`.
     pub fn entrypoints(&self, profile: Profile) -> Result<Vec<Entrypoint>, Error> {
-        if let Some(list) = self.answers().entrypoints.get(&profile) {
-            return Ok(list.clone());
+        {
+            let answers = self.answers();
+            if let Some(list) = answers.entrypoints.get(&profile) {
+                return Ok(list.clone());
+            }
+            // A missing profile after the Windows probe must not trigger enumeration.
+            #[cfg(all(windows, feature = "windows-qsv"))]
+            if answers.profiles.is_some() && self.vendor().contains("D3D12 (Intel") {
+                return Ok(Vec::new());
+            }
         }
         // SAFETY: an initialised display.
         let max = self.call(|raw| unsafe { ffi::vaMaxNumEntrypoints(raw) })?;

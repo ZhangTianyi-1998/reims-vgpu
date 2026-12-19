@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [features]
+windows-qsv = []
 # The test-only delays at named points of the arms and the sessions (`video_delay`), and the
 # paravirtual protocol's key names (`paravirt::names`), for the host-only harness of reims-vgpu's
 # tests, whose `testkit` feature turns this on. Without it the delays are empty inline functions.

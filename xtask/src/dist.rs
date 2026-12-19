@@ -69,6 +69,9 @@ pub const DEFAULT_OUT: &str = "dist-vulkan";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub profile: Profile,
+    /// Include the Intel oneVPL encoder in the Windows archive.
+    #[cfg(windows)]
+    pub windows_qsv: bool,
     /// The directory the tree is written into.
     pub out: PathBuf,
     /// The list of the library's functions Linux's archive lays out first, in its order
@@ -79,12 +82,14 @@ pub struct Options {
 
 /// The usage line.
 pub const USAGE: &str = "usage: cargo xtask dist [--platform vulkan] \
-[--profile dev|release|checked] [--release] [--out DIR]";
+[--profile dev|release|checked] [--release] [--out DIR] [--windows-qsv]";
 
 /// Parses the arguments. The default is a release build into `<target>/dist-vulkan`
 /// ([`DEFAULT_OUT`]); `--out` wins over it.
 pub fn parse_args(args: &[String], target_dir: &Path) -> Res<Options> {
     let mut profile = Profile("release".to_owned());
+    #[cfg(windows)]
+    let mut windows_qsv = false;
     let mut out = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -105,11 +110,15 @@ pub fn parse_args(args: &[String], target_dir: &Path) -> Res<Options> {
             "--profile" => profile = Profile(value("--profile")?),
             "--release" => profile = Profile("release".to_owned()),
             "--out" => out = Some(PathBuf::from(value("--out")?)),
+            #[cfg(windows)]
+            "--windows-qsv" => windows_qsv = true,
             other => return Err(format!("unknown argument `{other}`\n{USAGE}")),
         }
     }
     Ok(Options {
         profile,
+        #[cfg(windows)]
+        windows_qsv,
         out: out.unwrap_or_else(|| target_dir.join(DEFAULT_OUT)),
         link_order: repo_root().join(order::ORDER_FILE),
     })

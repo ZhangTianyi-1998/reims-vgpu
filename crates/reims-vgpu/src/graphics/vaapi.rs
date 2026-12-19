@@ -205,6 +205,8 @@ mod encode;
 mod fill;
 #[cfg(unix)]
 mod gpu_copy;
+#[cfg(all(windows, feature = "windows-qsv"))]
+mod qsv;
 // The GPU copy's pieces the video harness's fake arm copies its pictures with.
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use fill::stand_in_fills;
@@ -335,8 +337,8 @@ pub(crate) fn open_on_rt(
 /// the LUID Vulkan answers for it (`rt_platform::HostGpu`), over Mesa's VA-on-D3D12 driver, as
 /// [`open`] opens it; `None`, logged, where its GPU names none. Its pictures land by the CPU's
 /// copy, at the GPU's copy's refusal of each, counted (`rt_windows`); a reference picture is not
-/// decoded into its cache ([`CachedReferences::Apart`]), and no encoder is answered: rt imports
-/// no shared Direct3D 12 texture, which an encoder's input would be written through.
+/// decoded into its cache ([`CachedReferences::Apart`]). VA encoding needs a shared Direct3D 12
+/// texture. The optional oneVPL encoder instead consumes the session's staged NV12 planes.
 #[cfg(windows)]
 pub(crate) fn open_on_rt(
     device: &RtDevice,
@@ -415,6 +417,9 @@ struct VaapiVideo<P: Platform> {
     caps: Vec<RgfxVideoCodecCaps>,
     /// The profiles the driver encodes, which the encode entries of `caps` list.
     encoders: Arc<[EncoderSupport]>,
+    /// Present only if oneVPL produced an IDR on this device.
+    #[cfg(all(windows, feature = "windows-qsv"))]
+    qsv_adapter: Option<[u8; 8]>,
     /// What the driver's video processing writes into imports, as the display's check found it.
     writes_imports: ImportWrites,
     /// The imports of the outputs' memory, which the sessions share.
@@ -453,14 +458,24 @@ impl<P: Platform> VaapiVideo<P> {
             encoder_support(&display).into()
         } else {
             log::info!(
-                "hardware video: {NAME} at {at}: no encoder answered: the platform reads no \
-                 encoder's sources for it"
+                "hardware video: {NAME} at {at}: VA encoding disabled, no shared input import"
             );
             Arc::new([])
         };
         let encoders = repacked_profiles(encoders, copies.as_deref(), at);
         let mut caps = caps_of(&capabilities);
         caps.extend(encode::encode_caps_of(&encoders, &capabilities));
+        #[cfg(all(windows, feature = "windows-qsv"))]
+        let qsv_adapter = if !rules.encodes && caps.iter().any(|c| c.codec == RGFX_VIDEO_CODEC_H264)
+        {
+            let DisplayAt::Adapter(luid, _) = at;
+            qsv::probe(*luid).map(|entry| {
+                caps.push(entry);
+                *luid
+            })
+        } else {
+            None
+        };
         let decoders = [
             Profile::H264_CONSTRAINED_BASELINE,
             Profile::H264_MAIN,
@@ -534,6 +549,8 @@ impl<P: Platform> VaapiVideo<P> {
             device: device.clone_ref(),
             caps,
             encoders,
+            #[cfg(all(windows, feature = "windows-qsv"))]
+            qsv_adapter,
             writes_imports,
             imports,
             copies,
@@ -564,6 +581,13 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
     }
 
     fn encode_caps(&self, codec: &RgfxVideoCodecCaps) -> RgfxVideoEncodeCaps {
+        #[cfg(all(windows, feature = "windows-qsv"))]
+        if self.qsv_adapter.is_some()
+            && codec.direction == RGFX_VIDEO_ENCODE
+            && codec.codec == RGFX_VIDEO_CODEC_H264
+        {
+            return qsv::encode_caps();
+        }
         encode::encode_caps(codec, &self.encoders)
     }
 
@@ -589,6 +613,15 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
     fn session(&self, codec: u32, direction: u32) -> Option<Arc<dyn GraphicsVideoSession<P>>> {
         let entry = (self.caps.iter()).find(|c| c.codec == codec && c.direction == direction)?;
         if direction == RGFX_VIDEO_ENCODE {
+            #[cfg(all(windows, feature = "windows-qsv"))]
+            if let Some(luid) = self.qsv_adapter
+                && codec == RGFX_VIDEO_CODEC_H264
+            {
+                let encoder = qsv::Qsv::new(luid, entry.profiles);
+                let session =
+                    HostEncodeSession::new(&self.device, codec, "oneVPL QSV", Box::new(encoder))?;
+                return Some(Arc::new(session));
+            }
             let caps = encode::encode_caps(entry, &self.encoders);
             let filler = match self.copies.as_ref() {
                 Some(copies) => copies.filler(),

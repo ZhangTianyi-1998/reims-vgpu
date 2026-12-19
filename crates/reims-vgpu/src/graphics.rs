@@ -724,6 +724,9 @@ static ENDING: Mutex<Vec<Weak<dyn std::any::Any + Send + Sync>>> = Mutex::new(Ve
 /// threads, objects and GPU work to let go of the GPU device ([`GraphicsDevice::let_go_of_gpu`]).
 pub const LET_GO_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The budget for a snapshot's GPU work and the completed handlers that write guest pages.
+const SNAPSHOT_GPU_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long the device's reset waits for the decoder's locks its settle takes and for the queue
 /// walks begun before it, which commit their work as they end, from its start; and for the
 /// guest's work committed to the GPU before it with none of that work completing
@@ -1950,8 +1953,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         let decoder = control.decoder();
         decoder.flush_workers();
         decoder.flush_all_surface_caches(&control.device);
-        control.device.wait_idle();
-        Ok(())
+        control.wait_snapshot_idle()?;
+        // Workers can hand over completions after the rings first stopped. Recheck them
+        // before the host copies BAR 2 and before a save exports the ring counts.
+        self.quiesce_rings()
     }
 
     /// The device's stop of its rings and displays ([`reims_vgpu_graphics::Device::quiesce`]),
@@ -1967,7 +1972,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// drains pending compiles and workers, flushes dirty device-cached IOSurfaces back to Guest
     /// RAM, and waits for GPU idle. Fails (HostResources), with an error line, where the
     /// device's work under way, ring 0's take and its lanes' jobs, has not ended after 5 s, or
-    /// the pool's takes are still busy after 5 s, leaving the device's quiesce as it found it.
+    /// a completion is still on the host, the pool is still busy after 5 s, or the GPU or its handlers fail to
+    /// drain within 10 s. A failure leaves the device's quiesce as it found it.
     pub fn quiesce(&self) -> Result<(), Error> {
         entry::run(|_| {
             let was_quiesced = self.device.is_quiesced();
@@ -1992,8 +1998,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     ///
     /// Refused where a display after display 0 is plugged in (or was plugged in while the guest
     /// held BAR 5), where a live pool piece or Private block lacks a capture of its block, where
-    /// quiesce exceeds 5 s, or where GPU readback fails. The device's quiesce state is left as
-    /// the save found it.
+    /// quiesce fails to drain work or completions, or where GPU readback fails.
+    /// The device's quiesce state is left as the save found it.
     pub fn snapshot_save(&self) -> Result<Vec<u8>, Error> {
         entry::run(|_| {
             let was_quiesced = self.device.is_quiesced();
@@ -2183,7 +2189,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             );
 
             // The replay's zeroing of new buffers ends first, then the saved bytes are written.
-            control.device.wait_idle();
+            control.wait_snapshot_idle()?;
             if let (Some(pool), Some(ps)) = (&self.pool, &snap.shared_pool) {
                 pool.restore_bytes(ps)?;
             }
@@ -2243,7 +2249,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 snap.live_values.textures.len(),
                 snap.live_values.surface_caches.len(),
             );
-            control.device.wait_idle();
+            control.wait_snapshot_idle()?;
             self.device.unquiesce();
             Ok(())
         })
@@ -3118,6 +3124,29 @@ impl<P: Platform> DrawnPresents<P> {
 }
 
 impl<P: ApiPlatform> GraphicsControl<P> {
+    /// GPU retirement can precede the last CPU writeback into guest pages. Wait for both
+    /// under the same deadline before reading or replacing those pages.
+    fn wait_snapshot_idle(&self) -> Result<(), Error> {
+        let clock = self.platform.clock();
+        let start = clock.now_mono();
+        self.device.wait_idle(SNAPSHOT_GPU_BOUND).map_err(|why| {
+            log::error!(target: "reims_vgpu::graphics", "snapshot refused: {why}");
+            Error::HostResources
+        })?;
+        let left =
+            SNAPSHOT_GPU_BOUND.saturating_sub(clock.now_mono().saturating_duration_since(start));
+        let bounds = SettleBounds {
+            quiet: left,
+            ceiling: left,
+            notice: std::time::Duration::MAX,
+        };
+        self.device.settle(bounds, &mut |_| {}).map_err(|why| {
+            log::error!(target: "reims_vgpu::graphics", "snapshot refused: {why}");
+            Error::HostResources
+        })?;
+        Ok(())
+    }
+
     /// The device made the command queue `poster` posts for, before its create is answered
     /// ([`Host::queue_made`]): what its ring publishes bounds what a present waits for of it, and
     /// what a buffer of another queue waits for of it (`surface_order`, `commit_order`), from

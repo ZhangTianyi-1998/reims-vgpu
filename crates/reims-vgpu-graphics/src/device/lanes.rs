@@ -820,6 +820,9 @@ impl Lanes {
                         lane.served = false;
                         if lane.running.is_none() {
                             state.lanes.remove(&key);
+                            if state.lanes.is_empty() {
+                                self.moved.notify_all();
+                            }
                         }
                     }
                     if let Some(index) = spare {
@@ -1034,12 +1037,10 @@ impl Lanes {
         })
     }
 
-    /// Waits until no lane is running or has queued jobs, or the device ends, or, where given,
-    /// until `by` on [`now_ns`]'s clock: false where `by` came first.
+    /// A lane's thread gives up its lane in [`Self::next`] after posting its last answer.
+    /// [`Self::finished`] alone would let a quiesce miss that answer.
     pub(super) fn wait_idle(&self, by: Option<u64>) -> bool {
-        self.wait_until(by, |state| {
-            !(state.lanes.values()).any(|lane| lane.running.is_some() || !lane.jobs.is_empty())
-        })
+        self.wait_until(by, |state| state.lanes.is_empty())
     }
 
     /// Waits on [`Self::moved`] until `done` or the device's end, or, where given, until `by` on

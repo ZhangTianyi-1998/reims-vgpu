@@ -317,6 +317,126 @@ fn a_post_unwaiting_onto_a_full_queue_ring_returns_at_once_and_its_records_follo
     );
 }
 
+/// A thread between taking the last record and finishing its callback still owns
+/// part of the post, even though the hand-over is empty.
+#[test]
+fn a_quiesce_refuses_a_post_with_its_callback_under_way() {
+    let host = PostingHost::default();
+    let rig = queue_rig(&host);
+    let poster = host.poster();
+    let (started, wait) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    for cb in 0..HOLDS {
+        poster.post(&record(cb));
+    }
+    poster.post_unwaiting(
+        &record(HOLDS),
+        Some(Box::new(move || {
+            started.send(()).unwrap();
+            let _ = paused.recv_timeout(Duration::from_secs(5));
+        })),
+    );
+    let (_, consumed) = take_all(&rig, 0);
+    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    let saved = rig.device.quiesce();
+    resume.send(()).unwrap();
+    assert!(saved.is_err());
+    assert!(!rig.device.is_quiesced());
+    assert_eq!(take_all(&rig, consumed).0, [HOLDS]);
+}
+
+/// An answer already waiting for room precedes one handed over by the host and the
+/// next lane's answer. The lane must leave both to the first poster.
+#[test]
+fn a_refused_quiesce_keeps_a_waiting_answer_ahead_of_the_hand_over() {
+    let mut rig = Rig::new();
+    rig.start();
+    let full = RGFX_CONTROL_RING_DATA_SIZE as u64 / size_of::<RgfxComplete>() as u64;
+    for _ in 0..=full {
+        rig.send(vblank(0));
+    }
+    assert!(eventually(|| !rig.degraded.lock().is_empty()));
+    let shared = &rig.device.shared;
+    let poster = shared.control_poster(shared.epoch.load(Ordering::Acquire));
+    poster.post_unwaiting(&crate::control::complete(full + 2, RGFX_STATUS_OK), None);
+    let lane = std::thread::Builder::new()
+        .name("waiting-lane".into())
+        .spawn(move || poster.post(&crate::control::complete(full + 3, RGFX_STATUS_OK)))
+        .unwrap();
+    let joined = eventually(|| lane.is_finished());
+    let refused = rig.device.quiesce();
+    lane.join().unwrap();
+    assert!(joined);
+    assert!(refused.is_err());
+    assert!(!rig.device.is_quiesced());
+    for seqno in 1..=full + 3 {
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    }
+}
+
+/// The first waiting queue post owns the hand-over. A later GPU handler cannot
+/// take its head when the guest has yet to make room for the first post.
+#[test]
+fn a_waiting_queue_post_keeps_the_hand_over_until_quiesce() {
+    let host = PostingHost::default();
+    let rig = queue_rig(&host);
+    let poster = host.poster();
+    for cb in 0..HOLDS {
+        poster.post(&record(cb));
+    }
+    let first = poster.clone();
+    let waiter = std::thread::Builder::new()
+        .name("waiting-poster".into())
+        .spawn(move || first.post(&record(HOLDS)))
+        .unwrap();
+    assert!(eventually(|| !host.degraded().is_empty()));
+    poster.post_unwaiting(&record(HOLDS + 1), None);
+    poster.post_unwaiting(&record(HOLDS + 2), None);
+    let queue = rig.device.shared.queues.lock().by_obj[&QUEUE].clone();
+    let held_by_waiter = {
+        let held = queue.handed.lock();
+        held.posting && held.records.len() == 2
+    };
+    let refused = rig.device.quiesce();
+    let (_, consumed) = take_all(&rig, 0);
+    waiter.join().unwrap();
+    assert!(held_by_waiter);
+    assert!(refused.is_err());
+    assert!(eventually(|| produced(&rig) == consumed + 16 + 3 * 48));
+    assert_eq!(take_all(&rig, consumed).0, [HOLDS, HOLDS + 1, HOLDS + 2]);
+}
+
+/// The control thread cannot wait for the guest to free its ring while the VM is
+/// stopped. An answer handed over after a successful quiesce must survive a refused save.
+#[test]
+fn a_repeated_quiesce_refuses_an_answer_held_for_the_control_ring() {
+    let rig = Rig::with_host(Box::new(PostingHost::default()));
+    rig.start();
+    rig.device.quiesce().unwrap();
+    let shared = &rig.device.shared;
+    let poster = shared.control_poster(shared.epoch.load(Ordering::Acquire));
+    let next = RGFX_CONTROL_RING_DATA_SIZE as u64 / size_of::<RgfxComplete>() as u64 + 1;
+    for seqno in 1..next {
+        assert!(poster.try_post(&crate::control::complete(seqno, RGFX_STATUS_OK)));
+    }
+    poster.post_unwaiting(&crate::control::complete(next, RGFX_STATUS_OK), None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("quiesce".into())
+        .spawn(move || {
+            let refused = rig.device.quiesce();
+            let _ = tx.send((rig, refused));
+        })
+        .unwrap();
+    let (mut rig, refused) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(refused.is_err());
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
+    for seqno in 1..=next {
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    }
+}
+
 /// A post that waits for nothing, finding records handed over and not yet posted, goes behind
 /// them though the ring has room by then, and they are posted first, here or on the service
 /// thread its hand-over wakes; a tried post goes nowhere: here the guest takes the ring while the

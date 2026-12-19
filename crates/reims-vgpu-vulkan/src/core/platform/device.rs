@@ -626,8 +626,11 @@ pub trait GpuDevice<P: Platform>: Handle {
         desc: &FullComputePipelineDesc<'_, P>,
     ) -> Result<Option<P::ComputePipeline>, NsErrorText>;
 
-    /// Waits for all submitted GPU work on this device to complete without tearing down the device.
-    fn wait_idle(&self) {}
+    /// Flushes pending uploads and waits for GPU work, failing on timeout or device loss.
+    /// Completed handlers can still be running. [`Self::settle`] waits for those.
+    fn wait_idle(&self, _timeout: std::time::Duration) -> Result<(), &'static str> {
+        Ok(())
+    }
 
     /// Reads the current timeline value of a non-shared `MTLEvent` (0 if unsupported).
     fn event_signaled_value(&self, _event: &P::Event) -> u64 {

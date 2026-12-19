@@ -11807,7 +11807,7 @@ impl<P: Platform> Caches<P> {
             device,
             |queue| queue.command_buffer(ON),
             |cb| cb.commit(ON),
-            || device.wait_idle(),
+            || device.wait_idle(super::super::SNAPSHOT_GPU_BOUND),
             |cb| cb.wait_until_completed(ON),
             |buffer| device.read_standalone_buffer(buffer),
         )
@@ -11818,7 +11818,7 @@ impl<P: Platform> Caches<P> {
         device: &P::Device,
         mut command_buffer: impl FnMut(&P::CommandQueue) -> RaiseResult<Option<P::CommandBuffer>>,
         mut commit: impl FnMut(&P::CommandBuffer) -> RaiseResult<()>,
-        mut wait_idle: impl FnMut(),
+        mut wait_idle: impl FnMut() -> Result<(), &'static str>,
         mut wait_completed: impl FnMut(&P::CommandBuffer) -> RaiseResult<()>,
         mut read_buffer: impl FnMut(&P::Buffer) -> Result<Option<Vec<u8>>, &'static str>,
     ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
@@ -11897,7 +11897,7 @@ impl<P: Platform> Caches<P> {
             })();
             let mut wait_failed = false;
             if !submitted.is_empty() {
-                wait_idle();
+                wait_idle()?;
                 for (_, _, cb) in &submitted {
                     if wait_completed(cb).is_err() {
                         wait_failed = true;
@@ -20599,6 +20599,7 @@ pub(super) mod tests {
             || {
                 assert_eq!(caches.try_lock().unwrap().counts.shapes.written_back, 0);
                 retired.set(retired.get() + world.complete_all(CompleteOn::Caller));
+                Ok(())
             },
             |cb| cb.wait_until_completed(ON),
             |buffer| {
@@ -20701,7 +20702,10 @@ pub(super) mod tests {
             &r.device,
             |queue| queue.command_buffer(ON),
             |cb| cb.commit(ON),
-            || retired += world.complete_all(CompleteOn::Caller),
+            || {
+                retired += world.complete_all(CompleteOn::Caller);
+                Ok(())
+            },
             |cb| cb.wait_until_completed(ON),
             |_| panic!("a failed writeback must stop the snapshot before readback"),
         );
@@ -20771,6 +20775,7 @@ pub(super) mod tests {
                     None,
                     CompleteOn::Caller
                 ));
+                Ok(())
             },
             |cb| cb.wait_until_completed(ON),
             |_| panic!("a failed writeback must stop the snapshot before readback"),
@@ -20791,6 +20796,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_dirty_shapes_if_the_gpu_idle_wait_fails() {
+        let mut r = snapshot_rig(1);
+        dirty_unattached_cache(&mut r, BLOCK);
+        let exported = r.dec.surface_caches.export_unattached_with(
+            &r.device,
+            |queue| queue.command_buffer(ON),
+            |cb| cb.commit(ON),
+            || Err("GPU idle wait timed out"),
+            |_| panic!("an idle timeout must not start an unbounded command wait"),
+            |_| panic!("an idle timeout must stop the snapshot before readback"),
+        );
+        assert_eq!(exported, Err("GPU idle wait timed out"));
+        assert_eq!(r.p.world().complete_all(CompleteOn::Caller), 1);
+        let state = r.dec.caches();
+        assert_eq!(state.counts.shapes.written_back, 0);
+        assert!(state.by_block[&BLOCK].shapes.iter().all(|s| s.dirty));
+    }
+
+    #[test]
     fn snapshot_waits_for_each_submitted_writeback_status_after_wait_idle() {
         let mut r = snapshot_rig(1);
         dirty_unattached_cache(&mut r, BLOCK);
@@ -20805,6 +20829,7 @@ pub(super) mod tests {
                 // Simulate wait_idle returning before the completion worker has
                 // published the command buffer's final COMPLETED status.
                 assert_eq!(world.committed().len(), 1);
+                Ok(())
             },
             |cb| {
                 waited_completed += 1;

@@ -2263,6 +2263,10 @@ mod tests {
         });
         assert_eq!(made.add_completed_handler(on, handler), Ok(()));
         assert_eq!(made.commit(on), Ok(()));
+        assert_eq!(
+            device.wait_idle(Duration::from_millis(50)),
+            Err("GPU idle wait timed out")
+        );
         let left = device.settle(within(Duration::from_millis(50)), &mut |_| {});
         let left = left.expect_err("held on the GPU");
         assert!(
@@ -2292,6 +2296,7 @@ mod tests {
         let settled = settling.join().expect("the settle ends");
         assert_eq!(settled.map(|s| s.waited), Ok(1));
         assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(device.wait_idle(Duration::from_secs(10)), Ok(()));
 
         let buffer = device.new_buffer_of_length(on, 1 << 20, 0);
         let buffer = buffer.expect("never a raise").expect("a buffer");

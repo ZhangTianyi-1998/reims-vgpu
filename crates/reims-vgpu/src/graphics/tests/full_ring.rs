@@ -264,6 +264,38 @@ fn a_fanned_out_value_follows_its_signaller_s_own_record_through_a_full_ring() {
     );
 }
 
+/// The ring's producer count can only restore records the guest could already read.
+/// A full ring with later signals and the buffer's completion still on the host
+/// must refuse the save and leave them for the guest to take in order.
+#[test]
+fn a_snapshot_refuses_a_queue_with_completions_still_on_the_host() {
+    let (device, platform, mut guest, mut ring) =
+        one_queue_raising(DATA, noting_raises(&Raises::default(), || true));
+    guest.send(&device, shared_event_create(obj(1, 7), 0));
+    ring.send(&device, signalling(obj(1, 1), 100, obj(1, 7)));
+    let id = committed(&platform, 1)[0];
+    platform
+        .world()
+        .complete(id, CommandBufferStatus::COMPLETED, None, CompleteOn::Caller);
+    assert!(device.handed_over() > 0);
+
+    assert_eq!(
+        device.snapshot_save().map(|_| ()),
+        Err(Error::HostResources)
+    );
+    assert!(!device.device.is_quiesced());
+    assert_eq!(device.quiesce(), Err(Error::HostResources));
+    assert!(!device.device.is_quiesced());
+
+    let last = (RGFX_EVT_CB_COMPLETE, 100, 0);
+    let records = take_records_through(&mut ring, last);
+    let mut expected = vec![(RGFX_EVT_CB_SCHEDULED, 100, 0)];
+    expected.extend(values(obj(1, 7)));
+    expected.push(last);
+    assert_eq!(records, expected);
+    device.snapshot_save().unwrap();
+}
+
 /// The records a full ring held back when the device is reset are dropped: none reaches the
 /// rebooted guest, whose queue over the same rings gets its own buffer's completion first
 #[test]

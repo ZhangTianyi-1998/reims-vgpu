@@ -97,6 +97,8 @@ one. A new trap found the same way goes here.
 
 ## QEMU, the window and VM boots
 
+- A full completion ring can leave answers on the host after the GPU has finished. A save succeeded with the last of 150 event signals and the command buffer's completion still waiting to reach a 4 KiB ring. BAR 2 and its producer count carry only published records. Check both the hand-over and its posting thread before saving. On refusal the guest must get every answer in order, including one already waiting for room before a later hand-over.
+
 - A deferred incoming QEMU can have a live pid file and accept the QMP handshake
   before it can receive a snapshot. Check the socket peer against the process that
   was launched and ask that connection for `query-status`. Only `inmigrate` with

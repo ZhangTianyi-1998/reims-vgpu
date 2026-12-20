@@ -9,6 +9,8 @@ members = [
     "crates/reims-vgpu-video",
     "crates/reims-vgpu-video/conformance",
     "crates/reims-vgpu-graphics",
+    "crates/reims-vgpu-wireless",
+    "crates/reims-vgpu-bt-arbiter",
     "xtask",
 ]
 
@@ -27,17 +29,20 @@ reims-vgpu = { path = "crates/reims-vgpu", default-features = false }
 reims-vgpu-vulkan = { path = "crates/reims-vgpu-vulkan" }
 # The reims-graphics device: its wire format and host side.
 reims-vgpu-graphics = { path = "crates/reims-vgpu-graphics" }
+# The Wi-Fi chip model for a VM's own Wi-Fi driver, which binds it but does not yet start it: its
+# registers, RAM, download and rings.
+reims-vgpu-wireless = { path = "crates/reims-vgpu-wireless" }
 # The reims-graphics device's video on the host: its runtime and memory (`crate::video` of
 # `reims-vgpu`), and, on Linux, VA-API through libva and NVDEC through CUDA, their libraries
 # loaded at run time (`graphics::vaapi` and `graphics::nvidia` of `reims-vgpu`).
 reims-vgpu-video = { path = "crates/reims-vgpu-video" }
 # metal2vulkan's Metal types, for the Metal enums and descriptor values the runtime's calls take,
 # from metal2vulkan's public repository at the commit both name.
-metal2vulkan = { git = "https://github.com/reims-go/metal2vulkan", rev = "34e72993c6de5d7808f3770c5577321f55c3138f" }
+metal2vulkan = { git = "https://github.com/reims-go/metal2vulkan", rev = "5bb1276212ef343744d01505b3e33e24b803a396" }
 # The Vulkan platform's runtime (architecture D1), metal2vulkan-runtime: a Metal-shaped API on
 # Vulkan, one path for every device, under reims-vgpu-vulkan's `rt_platform` and `seam` and
 # reims-vgpu's `pool::rt_blocks`.
-metal2vulkan-runtime = { git = "https://github.com/reims-go/metal2vulkan", rev = "34e72993c6de5d7808f3770c5577321f55c3138f" }
+metal2vulkan-runtime = { git = "https://github.com/reims-go/metal2vulkan", rev = "5bb1276212ef343744d01505b3e33e24b803a396" }
 # The hashes of the Vulkan platform's metallib sources (reims-vgpu-vulkan/build.rs).
 sha2 = "0.10.9"
 # A display window's swapchain on Linux (reims-vgpu-vulkan/src/swapchain.rs), at the runtime's

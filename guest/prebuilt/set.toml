@@ -14,7 +14,7 @@ Arch = "x86_64"
 MinKernel = "20.0.0"
 MaxKernel = ""
 Comment = "Binds and routes the owned guest kexts"
-sha256 = "04a1d44c0c80c20a71f3a662c46b56a1732b8134f095fb2ac57ec790f72baf72"
+sha256 = "1289fc13424080b7e3c7e1b6268131f1ae6495516b46658d07455c8844d88428"
 
 [[kext]]
 BundlePath = "ReimsGraphics.kext"
@@ -24,7 +24,7 @@ Arch = "x86_64"
 MinKernel = "20.0.0"
 MaxKernel = ""
 Comment = "The reims-graphics display, accelerator and device control"
-sha256 = "6459a056685262ab0670141374a78249296fa98b45d4b712315f273cd909e983"
+sha256 = "b382661b8235deb9bfbd3612d03a3b548725261444ef2be4b7ef89aa1ac72ccd"
 
 [[kext]]
 BundlePath = "RgfxGate.kext"
@@ -34,4 +34,4 @@ Arch = "x86_64"
 MinKernel = "20.0.0"
 MaxKernel = ""
 Comment = "Installs the reims-graphics Metal bundle and admits it"
-sha256 = "774b1bb46453edae487f67194b3f849a44603039a1a7a26da05f3aa6cdb8e0bd"
+sha256 = "458a34d7facd351fb66734253196403bf7da8c5e33004528cbb1ae9e09b1df9d"

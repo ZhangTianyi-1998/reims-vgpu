@@ -1,0 +1,694 @@
+//! What the arbiter learned of R at its init ([`crate::init`]), and what it tells each stack of
+//! it.
+//!
+//! The arbiter answers the stacks' reads of R's identity and capabilities itself, from these
+//! claims, without a trip to R: both stacks see R's features and buffers, the host its address
+//! too. What it tells each stack R can do is R's own answer less what that stack may not send:
+//! - neither stack is told of the stored link keys' commands, which the arbiter never sends R
+//!   ([`crate::classify`]);
+//! - neither is told of a command R claims and then fails at the arbiter's init, which is how
+//!   the arbiter learns, from R's own answers, what the kernel's driver keeps from a chip by a
+//!   quirk;
+//! - neither is told of Enhanced Setup Synchronous Connection unless R's company, as R's own
+//!   version answer names it, has a row in the one table of company rules ([`COMPANIES`]) that
+//!   keeps it;
+//! - neither is told of transparent SCO where R's USB alternate settings lack wideband speech's
+//!   ([`crate::drv::narrowband`]);
+//! - the guest is told only of the commands it may send: the reads answered here, its share of
+//!   LE state, BR/EDR's settings that it keeps in a view of its own, its classic links' creates,
+//!   accepts and pairing replies, its inquiries and remote name requests, its synchronous
+//!   links' setups and accepts where it has a share of R's SCO buffers, and the commands on a
+//!   link of its own.
+//!
+//! Everything here has a fixed size: three feature pages and the specification's 64 octets of
+//! supported commands.
+
+use crate::arbiter::Stack;
+use crate::bits;
+use crate::buffers::Shares;
+use crate::hci::{self, Command, u8_at, u16_at};
+
+/// The LMP feature pages the arbiter reads and keeps: page 0 and the extended pages 1 and 2, as
+/// many as the Linux host stack keeps (HCI_MAX_PAGES). A controller that names a higher page has
+/// 2 told as its highest.
+pub const PAGES: usize = 3;
+
+/// Invalid HCI Command Parameters, the answer to a feature page past the highest.
+const INVALID_PARAMETERS: u8 = 0x12;
+
+/// The stored link keys' read, write and delete: the arbiter never sends them R (R keeps no key
+/// of either stack's) and tells neither stack of them, so neither stack's init sends one.
+pub const STORED_KEYS: [u16; 3] = [0x0c0d, 0x0c11, 0x0c12];
+
+/// The commands an unbranded clone of a CSR controller locks up on, which the kernel's driver
+/// keeps from one by its quirks (btusb.c, the fake-CSR quirks): Read Voice Setting, Read Page
+/// Scan Type, and the default erroneous data reporting's read and write.
+pub const CLONE_LOCKS: [u16; 4] = [0x0c25, 0x0c46, 0x0c5a, 0x0c5b];
+
+/// Enhanced Setup Synchronous Connection, which the host's stack sends for a SCO link where R
+/// has it (enhanced_sync_conn_capable, include/net/bluetooth/hci_core.h:2010-2012), and the
+/// plain Setup Synchronous Connection where it does not.
+pub const ENHANCED_SETUP: u16 = 0x043d;
+
+/// Transparent Synchronous Data, the LMP feature (page 0, octet 2, bit 3: LMP_TRANSPARENT,
+/// include/net/bluetooth/hci.h:589) without which the host's stack refuses wideband speech
+/// (net/bluetooth/sco.c:344).
+const TRANSPARENT: u8 = 0x08;
+
+/// A company's row in the table of company rules: what the kernel's driver does for that
+/// company's chips that the stacks are to be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Company {
+    /// The company identifier, as R's version answer names it (Read Local Version
+    /// Information's Company_Identifier, the Bluetooth SIG's assigned number).
+    pub id: u16,
+    /// The company's name.
+    pub name: &'static str,
+    /// Whether the stacks are told of Enhanced Setup Synchronous Connection where R has it.
+    pub enhanced_setup: bool,
+    /// The kernel's rule this row follows (Linux v7.2, drivers/bluetooth/btusb.c).
+    pub source: &'static str,
+    /// Whether the match of the company to the chips the kernel's rule is for is inferred: the
+    /// kernel keys its rule on the chip's USB ids, not on the company it answers. A row stays
+    /// inferred until tier 2 or a real adapter shows it.
+    pub inferred: bool,
+}
+
+/// The one table of company rules, keyed by the company R's own version answer names (a
+/// controller's standard answer over the protocol, the key the kernel's own drivers set: btusb.c
+/// gives MediaTek's chips manufacturer 70, btusb.c:4265). A row that keeps the command passes R's
+/// own bit through, as the host's stack uses it without the arbiter: its evidence is that the
+/// kernel's drivers for the company's chips set no quirk on it. A company with no row gets the
+/// conservative claims, never a guess: no Enhanced Setup Synchronous Connection, so the host's
+/// stack sets its SCO links up with the plain command, as the kernel does under
+/// HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN.
+pub static COMPANIES: [Company; 6] = [
+    Company {
+        id: 70,
+        name: "MediaTek",
+        enhanced_setup: false,
+        source: "btusb.c:4269: HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN for BTUSB_MEDIATEK",
+        inferred: true,
+    },
+    Company {
+        id: 29,
+        name: "Qualcomm",
+        enhanced_setup: false,
+        source: "btusb.c:3714-3717: HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN in \
+                 btusb_setup_qca, \"doesn't seem to work with the likes of HSP/HFP mSBC\"",
+        inferred: true,
+    },
+    Company {
+        id: 69,
+        name: "Qualcomm Atheros",
+        enhanced_setup: false,
+        source: "btusb.c:3714-3717: HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN in \
+                 btusb_setup_qca, \"doesn't seem to work with the likes of HSP/HFP mSBC\"",
+        inferred: true,
+    },
+    Company {
+        id: 93,
+        name: "Realtek",
+        enhanced_setup: true,
+        source: "btusb.c:4328-4338: BTUSB_REALTEK sets no quirk on the enhanced setup; its \
+                 wideband rule is an alternate setting's, BTUSB_USE_ALT3_FOR_WBS",
+        inferred: true,
+    },
+    Company {
+        id: 2,
+        name: "Intel",
+        enhanced_setup: true,
+        source: "btintel.c:3757, btintel_pcie.c:2815, btusb.c:4284: Intel's setups give \
+                 manufacturer 2 and set no quirk on the enhanced setup (set only at btusb.c:3717 \
+                 and 4269)",
+        inferred: true,
+    },
+    Company {
+        id: 15,
+        name: "Broadcom",
+        enhanced_setup: true,
+        source: "btusb.c:4217-4233: the patchram and Apple setups give manufacturer 15 and set \
+                 no quirk on the enhanced setup (set only at btusb.c:3717 and 4269)",
+        inferred: true,
+    },
+];
+
+/// The row of `id` in the table of company rules, where it has one.
+pub fn company(id: u16) -> Option<&'static Company> {
+    COMPANIES.iter().find(|c| c.id == id)
+}
+
+/// The reads the arbiter answers the host from its claims.
+const HOST_READS: [u16; 12] = [
+    0x1001, // Read Local Version Information
+    0x1002, // Read Local Supported Commands
+    0x1003, // Read Local Supported Features
+    0x1004, // Read Local Extended Features
+    0x1005, // Read Buffer Size
+    0x1009, // Read BD_ADDR
+    0x2002, // LE Read Buffer Size
+    0x2003, // LE Read Local Supported Features
+    0x200f, // LE Read Filter Accept List Size
+    0x202a, // LE Read Resolving List Size
+    0x203a, // LE Read Maximum Advertising Data Length
+    0x203b, // LE Read Number of Supported Advertising Sets
+];
+
+/// The reads the arbiter answers the guest: the host's but R's address, which is never the
+/// guest's (the guest has an identity of its own).
+const GUEST_READS: [u16; 11] = [
+    0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x2002, 0x2003, 0x200f, 0x202a, 0x203a, 0x203b,
+];
+
+/// The commands the guest is told R has, where R has them and their bits are known
+/// ([`bits`]): the reads answered here, its LE event mask and random address, its connections'
+/// creation, scanning, its entries in the filter accept list and the resolving list with
+/// address resolution, and the commands on a link of its own. Each later share of LE state with
+/// the guest adds its commands here.
+const GUEST_COMMANDS: [u16; 34] = [
+    0x2001, // LE Set Event Mask
+    0x2005, // LE Set Random Address
+    0x200d, // LE Create Connection
+    0x200e, // LE Create Connection Cancel
+    0x2043, // LE Extended Create Connection
+    0x200b, // LE Set Scan Parameters
+    0x200c, // LE Set Scan Enable
+    0x2041, // LE Set Extended Scan Parameters
+    0x2042, // LE Set Extended Scan Enable
+    0x2010, // LE Clear Filter Accept List
+    0x2011, // LE Add Device To Filter Accept List
+    0x2012, // LE Remove Device From Filter Accept List
+    0x2027, // LE Add Device To Resolving List
+    0x2028, // LE Remove Device From Resolving List
+    0x2029, // LE Clear Resolving List
+    0x202b, // LE Read Peer Resolvable Address
+    0x202c, // LE Read Local Resolvable Address
+    0x202d, // LE Set Address Resolution Enable
+    0x204e, // LE Set Privacy Mode
+    0x2002, // LE Read Buffer Size
+    0x2003, // LE Read Local Supported Features
+    0x200f, // LE Read Filter Accept List Size
+    0x202a, // LE Read Resolving List Size
+    0x0406, // Disconnect
+    0x041d, // Read Remote Version Information
+    0x1408, // Read Encryption Key Size
+    0x2013, // LE Connection Update
+    0x2015, // LE Read Channel Map
+    0x2016, // LE Read Remote Features
+    0x2019, // LE Enable Encryption
+    0x201a, // LE Long Term Key Request Reply
+    0x201b, // LE Long Term Key Request Negative Reply
+    0x2030, // LE Read PHY
+    0x2032, // LE Set PHY
+];
+
+/// BR/EDR's settings the guest writes and reads in a view of its own, which the arbiter answers
+/// and makes R's single value from (`arbiter/bredr_state.rs`): each setting's write and read,
+/// and Set Event Filter, whose clearing of every filter it keeps. The guest is told of those
+/// whose bits are known ([`bits`]), where R has them: every one but Read and Write Encryption
+/// Mode, whose bits the specification no longer has.
+pub(crate) const GUEST_BREDR: [u16; 48] = [
+    0x0c01, // Set Event Mask
+    0x0c63, // Set Event Mask Page 2
+    0x0c3a, // Write Current IAC LAP
+    0x0c39, // Read Current IAC LAP
+    0x0c47, // Write Page Scan Type
+    0x0c46, // Read Page Scan Type
+    0x0c43, // Write Inquiry Scan Type
+    0x0c42, // Read Inquiry Scan Type
+    0x0c1c, // Write Page Scan Activity
+    0x0c1b, // Read Page Scan Activity
+    0x0c1e, // Write Inquiry Scan Activity
+    0x0c1d, // Read Inquiry Scan Activity
+    0x0c24, // Write Class of Device
+    0x0c23, // Read Class of Device
+    0x0c13, // Write Local Name
+    0x0c14, // Read Local Name
+    0x0c52, // Write Extended Inquiry Response
+    0x0c51, // Read Extended Inquiry Response
+    0x0c1a, // Write Scan Enable
+    0x0c19, // Read Scan Enable
+    0x080f, // Write Default Link Policy Settings
+    0x080e, // Read Default Link Policy Settings
+    0x0c26, // Write Voice Setting
+    0x0c25, // Read Voice Setting
+    0x0c5b, // Write Default Erroneous Data Reporting
+    0x0c5a, // Read Default Erroneous Data Reporting
+    0x0c45, // Write Inquiry Mode
+    0x0c44, // Read Inquiry Mode
+    0x0c18, // Write Page Timeout
+    0x0c17, // Read Page Timeout
+    0x0c16, // Write Connection Accept Timeout
+    0x0c15, // Read Connection Accept Timeout
+    0x0c56, // Write Simple Pairing Mode
+    0x0c55, // Read Simple Pairing Mode
+    0x0c7a, // Write Secure Connections Host Support
+    0x0c79, // Read Secure Connections Host Support
+    0x0c20, // Write Authentication Enable
+    0x0c1f, // Read Authentication Enable
+    0x0c0a, // Write PIN Type
+    0x0c09, // Read PIN Type
+    0x0c22, // Write Encryption Mode
+    0x0c21, // Read Encryption Mode
+    0x0c49, // Write AFH Channel Assessment Mode
+    0x0c48, // Read AFH Channel Assessment Mode
+    0x0c3f, // Set AFH Host Channel Classification
+    0x0c2f, // Write Synchronous Flow Control Enable
+    0x0c2e, // Read Synchronous Flow Control Enable
+    0x0c05, // Set Event Filter
+];
+
+/// BR/EDR's commands of the guest's classic links (`arbiter/classic.rs`): its creates toward a
+/// peer and their cancels, its answers to the connection requests offered to it, the pairing
+/// replies for a peer its link or pending link is to, and the commands on a link of its own.
+/// The guest is told of those whose bits are known ([`bits`]), where R has them: every one but
+/// Park State and Exit Park State, whose bits the specification no longer has.
+pub(crate) const GUEST_CLASSIC: [u16; 49] = [
+    0x0405, // Create Connection
+    0x0408, // Create Connection Cancel
+    0x0409, // Accept Connection Request
+    0x040a, // Reject Connection Request
+    0x040b, // Link Key Request Reply
+    0x040c, // Link Key Request Negative Reply
+    0x040d, // PIN Code Request Reply
+    0x040e, // PIN Code Request Negative Reply
+    0x040f, // Change Connection Packet Type
+    0x0411, // Authentication Requested
+    0x0413, // Set Connection Encryption
+    0x0415, // Change Connection Link Key
+    0x041b, // Read Remote Supported Features
+    0x041c, // Read Remote Extended Features
+    0x041f, // Read Clock Offset
+    0x042b, // IO Capability Request Reply
+    0x042c, // User Confirmation Request Reply
+    0x042d, // User Confirmation Request Negative Reply
+    0x042e, // User Passkey Request Reply
+    0x042f, // User Passkey Request Negative Reply
+    0x0430, // Remote OOB Data Request Reply
+    0x0433, // Remote OOB Data Request Negative Reply
+    0x0434, // IO Capability Request Negative Reply
+    0x0445, // Remote OOB Extended Data Request Reply
+    0x0801, // Hold Mode
+    0x0803, // Sniff Mode
+    0x0804, // Exit Sniff Mode
+    0x0805, // Park State
+    0x0806, // Exit Park State
+    0x0807, // QoS Setup
+    0x0809, // Role Discovery
+    0x080b, // Switch Role
+    0x080c, // Read Link Policy Settings
+    0x080d, // Write Link Policy Settings
+    0x0810, // Flow Specification
+    0x0811, // Sniff Subrating
+    0x0c08, // Flush
+    0x0c27, // Read Automatic Flush Timeout
+    0x0c28, // Write Automatic Flush Timeout
+    0x0c36, // Read Link Supervision Timeout
+    0x0c37, // Write Link Supervision Timeout
+    0x0c53, // Refresh Encryption Key
+    0x0c5f, // Enhanced Flush
+    0x0c60, // Send Keypress Notification
+    0x1401, // Read Failed Contact Counter
+    0x1402, // Reset Failed Contact Counter
+    0x1403, // Read Link Quality
+    0x1406, // Read AFH Channel Map
+    0x1407, // Read Clock
+];
+
+/// BR/EDR's inquiry and remote name commands, which the arbiter carries for both stacks
+/// (`arbiter/inquiry.rs`), and Read Inquiry Response Transmit Power Level, a read of R's own
+/// value. Every one's bit is known.
+pub(crate) const GUEST_INQUIRY: [u16; 7] = [
+    0x0401, // Inquiry
+    0x0402, // Inquiry Cancel
+    0x0403, // Periodic Inquiry Mode
+    0x0404, // Exit Periodic Inquiry Mode
+    0x0419, // Remote Name Request
+    0x041a, // Remote Name Request Cancel
+    0x0c58, // Read Inquiry Response Transmit Power Level
+];
+
+/// BR/EDR's synchronous link commands, which the arbiter carries for the guest on its own ACL
+/// links (`arbiter/sco.rs`): told where the guest has a share of R's SCO buffers. Every one's
+/// bit is known.
+pub(crate) const GUEST_SCO: [u16; 5] = [
+    0x0428, // Setup Synchronous Connection
+    0x0429, // Accept Synchronous Connection Request
+    0x042a, // Reject Synchronous Connection Request
+    0x043d, // Enhanced Setup Synchronous Connection
+    0x043e, // Enhanced Accept Synchronous Connection Request
+];
+
+/// The advertising commands the guest is told R has where it shares R's advertising sets: the
+/// extended sets' own, and legacy advertising's, which the arbiter carries on a set of the
+/// guest's.
+const GUEST_ADVERTISING: [u16; 13] = [
+    0x2006, 0x2008, 0x2009, 0x200a, 0x2035, 0x2036, 0x2037, 0x2038, 0x2039, 0x203a, 0x203b, 0x203c,
+    0x203d,
+];
+
+/// LE Coded's bit (bit 11) in the second octet of the LE features.
+const CODED: u8 = 0x08;
+
+/// The most advertising sets a controller has: LE Read Number of Supported Advertising Sets
+/// answers at most 0xF0 (volume 4, part E, 7.8.58).
+pub const MAX_SETS: u8 = 0xf0;
+
+/// Whether `opcode` is an advertising command: legacy advertising's, and the extended and
+/// periodic advertising sets' (volume 4, part E, 7.8.5 to 7.8.9 and 7.8.53 to 7.8.63).
+pub fn advertising(opcode: u16) -> bool {
+    matches!(opcode, 0x2006..=0x200a | 0x2035..=0x2040)
+}
+
+/// Whether R's version answer (Read Local Version Information's return parameters) is an
+/// unbranded clone's of a CSR controller, by the kernel's own rule (btusb.c, the fake-CSR
+/// check): a controller that says it is CSR's (company 10) and whose HCI revision and LMP
+/// subversion, both CSR's firmware build, differ, or whose build predates the Bluetooth version
+/// it claims.
+pub fn csr_clone(version: &[u8]) -> bool {
+    let hci_version = u8_at(version, 0);
+    let revision = u16_at(version, 1);
+    let company = u16_at(version, 4);
+    let build = u16_at(version, 6);
+    // The last build of each version: 1.1, 1.2, 2.0, 2.1 and 4.0.
+    let lasts: [(u16, u8); 5] = [
+        (0x034e, 1),
+        (0x0529, 2),
+        (0x0c5c, 3),
+        (0x1899, 4),
+        (0x22bb, 6),
+    ];
+    company == 10
+        && (revision != build
+            || lasts
+                .iter()
+                .any(|&(last, version)| build <= last && hci_version > version))
+}
+
+/// `returns` as `N` bytes, zero past its end.
+pub(crate) fn take<const N: usize>(returns: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8_at(returns, i);
+    }
+    out
+}
+
+/// What the arbiter learned of R, each field R's answer's return parameters after its status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claims {
+    /// Read Local Version Information's.
+    pub(crate) version: [u8; 8],
+    /// Read Local Supported Commands', less the commands the arbiter learned R fails and the
+    /// ones it never sends.
+    pub(crate) commands: [u8; 64],
+    /// The LMP feature pages 0 to 2.
+    pub(crate) features: [[u8; 8]; PAGES],
+    /// The highest page R answered, at most `PAGES - 1`.
+    pub(crate) max_page: u8,
+    /// Read BD_ADDR's.
+    pub(crate) address: [u8; 6],
+    /// Read Buffer Size's.
+    pub(crate) buffers: [u8; 7],
+    /// LE Read Buffer Size's.
+    pub(crate) le_buffers: [u8; 3],
+    /// LE Read Local Supported Features'.
+    pub(crate) le_features: [u8; 8],
+    /// The filter accept list's size, where R gave it.
+    pub(crate) accept_list: Option<u8>,
+    /// The resolving list's size, where R gave it.
+    pub(crate) resolving_list: Option<u8>,
+    /// Whether R does no Write Authenticated Payload Timeout: the arbiter then answers a stack's
+    /// itself, as the kernel skips it for such a chip (hci_event.c, its quirk).
+    pub(crate) answers_payload_timeout: bool,
+    /// R's advertising sets, at most [`MAX_SETS`]; 0 without LE extended advertising.
+    pub(crate) sets: u8,
+    /// LE Read Maximum Advertising Data Length's.
+    pub(crate) max_advertising_data: [u8; 2],
+    /// Whether R scans with the extended commands: it has LE extended advertising and took LE
+    /// Set Extended Scan Parameters at the arbiter's init. Where it failed them, as some chips do
+    /// that claim them, the arbiter scans with the legacy commands, which such a chip takes
+    /// beside its extended advertising.
+    pub(crate) ext_scan: bool,
+}
+
+impl Default for Claims {
+    fn default() -> Claims {
+        Claims {
+            version: [0; 8],
+            commands: [0; 64],
+            features: [[0; 8]; PAGES],
+            max_page: 0,
+            address: [0; 6],
+            buffers: [0; 7],
+            le_buffers: [0; 3],
+            le_features: [0; 8],
+            accept_list: None,
+            resolving_list: None,
+            answers_payload_timeout: false,
+            sets: 0,
+            max_advertising_data: [0; 2],
+            ext_scan: false,
+        }
+    }
+}
+
+impl Claims {
+    /// Whether R has LE (LMP features page 0, LE Supported (Controller)).
+    pub fn has_le(&self) -> bool {
+        self.feature(0, 4) & 0x40 != 0
+    }
+
+    /// Whether R has extended LMP feature pages (page 0, Extended features).
+    pub fn extended_features(&self) -> bool {
+        self.feature(0, 7) & 0x80 != 0
+    }
+
+    /// Whether R has LE Extended Advertising (LE features bit 12), and with it advertising sets
+    /// of their own addresses, which the stacks can share; without, R advertises only legacy
+    /// advertising's one set under its one random address.
+    pub fn extended_advertising(&self) -> bool {
+        u8_at(&self.le_features, 1) & 0x10 != 0
+    }
+
+    /// Whether the stacks are told R scans on LE Coded (LE features bit 11): R said so, and took
+    /// a scan on it at the arbiter's init.
+    pub fn coded(&self) -> bool {
+        u8_at(&self.le_features, 1) & CODED != 0
+    }
+
+    /// Takes LE Coded out of the LE features both stacks are told: R failed a scan on it.
+    pub(crate) fn clear_coded(&mut self) {
+        if let Some(f) = self.le_features.get_mut(1) {
+            *f &= !CODED;
+        }
+    }
+
+    /// The advertising sets `stack` is told R has, and may hold: on R with LE extended
+    /// advertising, one for the host (its stack advertises only when an application asks) and
+    /// the rest for the guest; none without.
+    pub fn sets_for(&self, stack: Stack) -> u8 {
+        if !self.extended_advertising() {
+            return 0;
+        }
+        match stack {
+            Stack::Host => self.sets.min(1),
+            Stack::Guest => self.sets.saturating_sub(1),
+        }
+    }
+
+    /// Whether R is an unbranded clone of a CSR controller ([`csr_clone`]).
+    pub fn csr_clone(&self) -> bool {
+        csr_clone(&self.version)
+    }
+
+    /// R's company, as its version answer names it.
+    pub fn company(&self) -> u16 {
+        u16_at(&self.version, 4)
+    }
+
+    /// Takes out what R's company's row does not keep, or what a company with no row is not
+    /// told ([`COMPANIES`]): Enhanced Setup Synchronous Connection.
+    pub(crate) fn company_rules(&mut self) {
+        if !company(self.company()).is_some_and(|c| c.enhanced_setup) {
+            self.clear(ENHANCED_SETUP);
+        }
+    }
+
+    /// Whether the stacks are told R has transparent SCO, which wideband speech needs.
+    pub fn transparent(&self) -> bool {
+        self.feature(0, 2) & TRANSPARENT != 0
+    }
+
+    /// Takes transparent SCO out of the features both stacks are told: R's USB alternate
+    /// settings lack wideband speech's ([`crate::drv::narrowband`]).
+    pub(crate) fn narrowband(&mut self) {
+        if let Some(o) = self.features.first_mut().and_then(|p| p.get_mut(2)) {
+            *o &= !TRANSPARENT;
+        }
+    }
+
+    /// R's ACL data buffers as the arbiter splits them between the stacks ([`crate::buffers`]):
+    /// its BR/EDR packets, and LE's own where LE Read Buffer Size names a length.
+    pub fn shares(&self) -> Shares {
+        let le = if u16_at(&self.le_buffers, 0) == 0 {
+            0
+        } else {
+            u16::from(u8_at(&self.le_buffers, 2))
+        };
+        Shares::split(u16_at(&self.buffers, 3), le)
+    }
+
+    /// `stack`'s share of R's SCO packets (Read Buffer Size's count): the guest gets half,
+    /// rounded down, where R has two or more, and the host the rest, so that the host always
+    /// keeps one where R has one.
+    pub fn sco_share(&self, stack: Stack) -> u16 {
+        let n = u16_at(&self.buffers, 5);
+        let guest = if n >= 2 {
+            n.checked_div(2).unwrap_or(0)
+        } else {
+            0
+        };
+        match stack {
+            Stack::Host => n.saturating_sub(guest),
+            Stack::Guest => guest,
+        }
+    }
+
+    /// Whether the guest may have synchronous links: its share of R's SCO packets is not 0.
+    pub fn guest_sco(&self) -> bool {
+        self.sco_share(Stack::Guest) > 0
+    }
+
+    /// Read Buffer Size's return parameters for `stack`: R's, but for the ACL and SCO packets,
+    /// which are `stack`'s shares of R's BR/EDR pool and of its SCO packets.
+    fn buffers_for(&self, stack: Stack) -> [u8; 7] {
+        let mut out = self.buffers;
+        let [lo, hi] = self.shares().of(stack).acl.to_le_bytes();
+        let [sco_lo, sco_hi] = self.sco_share(stack).to_le_bytes();
+        for (at, byte) in [(3, lo), (4, hi), (5, sco_lo), (6, sco_hi)] {
+            if let Some(o) = out.get_mut(at) {
+                *o = byte;
+            }
+        }
+        out
+    }
+
+    /// LE Read Buffer Size's return parameters for `stack`: R's, but for the packets of LE's own
+    /// pool, which are `stack`'s share.
+    fn le_buffers_for(&self, stack: Stack) -> [u8; 3] {
+        let mut out = self.le_buffers;
+        let shares = self.shares();
+        if let Some(o) = out.get_mut(2).filter(|_| shares.own_le) {
+            *o = u8::try_from(shares.of(stack).le).unwrap_or(u8::MAX);
+        }
+        out
+    }
+
+    /// Whether R has `opcode`, as the arbiter now knows: R said so and has not failed it.
+    pub fn has(&self, opcode: u16) -> bool {
+        bits::has(&self.commands, opcode)
+    }
+
+    /// Takes `opcode` out of what R has.
+    pub(crate) fn clear(&mut self, opcode: u16) {
+        bits::clear(&mut self.commands, opcode);
+    }
+
+    /// Byte `at` of feature page `page`, zero past what R gave.
+    fn feature(&self, page: usize, at: usize) -> u8 {
+        self.features.get(page).map_or(0, |p| u8_at(p, at))
+    }
+
+    /// What `stack` is told R can do: Read Local Supported Commands' octets.
+    pub fn commands_for(&self, stack: Stack) -> [u8; 64] {
+        match stack {
+            Stack::Host => self.commands,
+            Stack::Guest => {
+                let mut out = [0; 64];
+                let advertising: &[u16] = if self.sets_for(Stack::Guest) > 0 {
+                    GUEST_ADVERTISING.as_slice()
+                } else {
+                    &[]
+                };
+                let sco: &[u16] = if self.guest_sco() {
+                    GUEST_SCO.as_slice()
+                } else {
+                    &[]
+                };
+                let bredr = GUEST_BREDR
+                    .iter()
+                    .chain(&GUEST_CLASSIC)
+                    .chain(&GUEST_INQUIRY)
+                    .chain(sco);
+                for &op in GUEST_COMMANDS.iter().chain(bredr).chain(advertising) {
+                    if self.has(op) {
+                        bits::set(&mut out, op);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Whether the arbiter answers `stack`'s `opcode` itself, from its claims, once it has them.
+    pub fn reads(stack: Stack, opcode: u16) -> bool {
+        match stack {
+            Stack::Host => HOST_READS.contains(&opcode),
+            Stack::Guest => GUEST_READS.contains(&opcode),
+        }
+    }
+
+    /// The arbiter's own answer to `stack`'s `command`, its status first, where it answers it
+    /// without R: a read of R's claims, or a command R was learned not to do and the kernel
+    /// would not send it.
+    pub fn answer(&self, stack: Stack, command: &Command) -> Option<Vec<u8>> {
+        let with = |returns: &[u8]| {
+            let mut out = vec![hci::SUCCESS];
+            out.extend_from_slice(returns);
+            Some(out)
+        };
+        if command.opcode == 0x0c7c && self.answers_payload_timeout {
+            let [lo, hi] = hci::handle_at(&command.params, 0).to_le_bytes();
+            return with(&[lo, hi]);
+        }
+        if !Claims::reads(stack, command.opcode) {
+            return None;
+        }
+        match command.opcode {
+            0x1001 => with(&self.version),
+            0x1002 => with(&self.commands_for(stack)),
+            0x1003 => with(self.features.first().unwrap_or(&[0; 8])),
+            0x1004 => {
+                let page = u8_at(&command.params, 0);
+                let kept = self
+                    .features
+                    .get(usize::from(page))
+                    .filter(|_| page <= self.max_page);
+                let mut out = vec![
+                    if kept.is_some() {
+                        hci::SUCCESS
+                    } else {
+                        INVALID_PARAMETERS
+                    },
+                    page,
+                    self.max_page,
+                ];
+                out.extend_from_slice(kept.unwrap_or(&[0; 8]));
+                Some(out)
+            }
+            0x1005 => with(&self.buffers_for(stack)),
+            0x1009 => with(&self.address),
+            0x2002 => with(&self.le_buffers_for(stack)),
+            0x2003 => with(&self.le_features),
+            0x200f => self.accept_list.and_then(|n| with(&[n])),
+            0x202a => self.resolving_list.and_then(|n| with(&[n])),
+            0x203a if self.extended_advertising() => with(&self.max_advertising_data),
+            0x203b if self.extended_advertising() => with(&[self.sets_for(stack)]),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

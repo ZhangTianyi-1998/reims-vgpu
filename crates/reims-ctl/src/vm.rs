@@ -158,6 +158,21 @@ impl ImageFormat {
     }
 }
 
+/// The version in the header of the qcow2 image at `path`, its 4 bytes after the magic, big-endian
+/// (QEMU's docs/interop/qcow2.txt): 2 or 3. None where the file is no qcow2 image or its header
+/// doesn't read.
+pub fn qcow2_version(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut h = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut h))
+        .ok()?;
+    if h[..4] != *b"QFI\xfb" {
+        return None;
+    }
+    Some(u32::from_be_bytes([h[4], h[5], h[6], h[7]]))
+}
+
 /// The guest's graphics device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -741,8 +756,8 @@ impl Gpu {
 #[serde(default)]
 pub struct Audio {
     pub enabled: bool,
-    /// QEMU's audio backend (`pipewire`, `pa`, `alsa`, `none`); the host's best
-    /// by default.
+    /// QEMU's audio backend (`pipewire`, `pa`, `alsa`, `none`), used as named; by default, the
+    /// first whose server or device answers at each start (`install::default_audio_backend`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }
@@ -1202,6 +1217,11 @@ pub struct UsbDevice {
     /// Its name when it was chosen, shown while it is not plugged in.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// For one of Apple's iOS devices chosen on a Linux host, its serial number: the name of the
+    /// marker that keeps the host's usbmuxd off it while the VM runs (usb.rs, `UDEV_HOLD_RULE`),
+    /// which must be there before the device is plugged in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
 }
 
 impl UsbDevice {
@@ -1879,6 +1899,28 @@ impl Registry {
 pub(crate) mod tests {
     use super::*;
 
+    /// A qcow2 image's version is read from its header, 2 or 3; a raw image, a file shorter than
+    /// the header and a missing file have none.
+    #[test]
+    fn a_qcow2_images_version_is_read_from_its_header() {
+        let id = std::process::id();
+        let dir = std::env::temp_dir().join(format!("reims-ctl-qcow2-version-{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let header = |v: u32| [&b"QFI\xfb"[..], &v.to_be_bytes(), &[0u8; 96]].concat();
+        assert_eq!(qcow2_version(&file("v2.qcow2", &header(2))), Some(2));
+        assert_eq!(qcow2_version(&file("v3.qcow2", &header(3))), Some(3));
+        assert_eq!(qcow2_version(&file("disk.img", &[0u8; 4096])), None);
+        assert_eq!(qcow2_version(&file("short.qcow2", b"QFI\xfb\0\0")), None);
+        assert_eq!(qcow2_version(&dir.join("missing.qcow2")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `quote_word` writes each word, a Windows path's backslashes, quotes of both kinds and an
     /// empty one among them, so that `split_args` reads it back as it was.
     #[test]
@@ -2506,6 +2548,7 @@ pub(crate) mod tests {
             id: "1050:0407".into(),
             port: Some("3-2.1".into()),
             name: "Yubico YubiKey".into(),
+            serial: None,
         }];
         assert!(c.check().is_ok());
         let text = toml::to_string_pretty(&c).unwrap();
@@ -2520,6 +2563,7 @@ pub(crate) mod tests {
             id: id.into(),
             port: port.map(String::from),
             name: String::new(),
+            serial: None,
         };
         // Saved without a port or a name, it reads back so.
         c.usb = vec![u("0403:6001", None)];
@@ -2850,6 +2894,7 @@ pub(crate) mod tests {
             id: id.into(),
             port: None,
             name: name.into(),
+            serial: None,
         };
         let mut c = x86_64_config();
         c.usb = vec![usb("1050:0407", "key"), usb("046d:c52b", "receiver")];

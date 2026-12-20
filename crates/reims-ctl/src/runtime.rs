@@ -323,7 +323,7 @@ fn displays_line(name: &str, mask: u32) -> String {
 /// A VM's state, as its summary states it: running, with QEMU's pid `pid`, headless where its
 /// start was ([`started_headless`]), with the command that shows its screen; or paused because
 /// the host's disk is full (`full`); or stopped, with why where its QEMU log tells
-/// ([`stopped_why`]).
+/// ([`stopped_why`]), or, for an arm64 VM whose first boot is left, that its start finishes it.
 pub fn state_line(vm: &Vm, pid: Option<i32>, full: Option<&DiskFull>) -> String {
     match (pid, full) {
         (Some(p), Some(f)) => format!("paused (pid {p}): {}", f.explain(vm)),
@@ -332,6 +332,12 @@ pub fn state_line(vm: &Vm, pid: Option<i32>, full: Option<&DiskFull>) -> String 
             vm.name()
         ),
         (Some(p), None) => format!("running (pid {p})"),
+        // Its first boot ends at the guest's reset, which QEMU does not trace, so its log alone
+        // would say QEMU ended without shutting it down.
+        (None, _) if crate::first_boot::left(vm) => format!(
+            "stopped, its first boot unfinished: reims-ctl start {} finishes it",
+            vm.name()
+        ),
         (None, _) => match stopped_why(vm) {
             Some(why) => format!("stopped: {why}"),
             None => "stopped".into(),
@@ -840,16 +846,51 @@ fn sata_disk(vm: &Vm, q: &Q35, installer: &Path) -> String {
     }
 }
 
-/// Warnings about the host, or the guest's last boot, for a start that would still work. Each is
-/// about the library, which a VM on VMware SVGA does not run.
+/// Warnings about the host, or the guest's last boot, for a start that would still work, which a
+/// start prints before it runs QEMU, the interface shows in the VM's view and a report lists
+/// (`reims-ctl report` prints the AES one in the terminal too):
+/// that this host gives VMs no AES instructions ([`aes_note`]), the sound's, and the rest, which
+/// are about the library, which a VM on VMware SVGA does not run.
 pub fn warnings(vm: &Vm, host: Host) -> Vec<String> {
+    warnings_on(vm, host, crate::host::host_aes())
+}
+
+/// What an x86-64 VM is told where this host gives VMs no AES instructions ([`aes_note`]):
+/// three sentences on one line, as the warnings list them.
+pub const AES_NOTE: &str = "This host's CPU does not give VMs its AES instructions (AES-NI). \
+                            macOS in the VM then does its encryption in software, so web pages \
+                            and disk encryption use more CPU. To fix it, turn on AES or AES-NI \
+                            in this host's firmware (BIOS/UEFI) settings; if this host is itself \
+                            a VM, turn it on in the machine it runs on.";
+
+/// [`AES_NOTE`] for an x86-64 VM on a host that gives VMs no AES instructions, as `aes` says
+/// ([`crate::host::host_aes`]): the guest then does its encryption in software. A notice, which
+/// never keeps the VM from starting. None where the host gives them, where that can't be told,
+/// and for an arm64 VM; and on a host that is not x86-64, a Mac or an arm64 Linux host, where it
+/// doesn't apply and `aes` is None.
+pub fn aes_note(vm: &Vm, aes: Option<bool>) -> Option<String> {
+    let x86 = vm.config.profile == Profile::Q35X86_64;
+    (x86 && aes == Some(false)).then(|| AES_NOTE.to_string())
+}
+
+/// [`warnings`], where whether this host gives VMs its CPU's AES instructions is `aes`.
+fn warnings_on(vm: &Vm, host: Host, aes: Option<bool>) -> Vec<String> {
     let mut w = Vec::new();
+    w.extend(aes_note(vm, aes));
     if vm.config.audio.enabled
         && let Ok(qemu) = crate::install::qemu_binary(vm.config.profile)
     {
-        let backend = vm.config.audio.backend.clone().unwrap_or_else(|| {
-            crate::install::default_audio_backend(&crate::install::audio_backends(&qemu))
-        });
+        let backends = crate::install::audio_backends(&qemu);
+        let backend = match &vm.config.audio.backend {
+            Some(b) => b.clone(),
+            None => {
+                let b = default_audio_backend(vm, &backends);
+                if crate::qemu::has_sound(vm, host) {
+                    w.extend(crate::qemu::silent_note(&b, &backends));
+                }
+                b
+            }
+        };
         w.extend(crate::qemu::sound_note(
             &backend,
             crate::os::sound_devices(),
@@ -1035,10 +1076,22 @@ fn rotate(path: &Path) {
     let _ = std::fs::rename(path, nth(1));
 }
 
+/// The audio backend for `vm` where it names none, decided now from what answers on the host
+/// ([`crate::install::default_audio_backend`]), among `backends`, its QEMU's; `none` where it names
+/// one or has audio off, which nothing then reads ([`Ctx::audio_backend`]), so that no sound
+/// server is connected to, or started, for a VM that takes none.
+fn default_audio_backend(vm: &Vm, backends: &[String]) -> String {
+    if vm.config.audio.enabled && vm.config.audio.backend.is_none() {
+        crate::install::default_audio_backend(backends, &crate::os::SoundHost::current())
+    } else {
+        "none".into()
+    }
+}
+
 pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
     let qemu = crate::install::qemu_binary(vm.config.profile)?;
     let backends = crate::install::audio_backends(&qemu);
-    let audio_backend = crate::install::default_audio_backend(&backends);
+    let audio_backend = default_audio_backend(vm, &backends);
     if vm.config.audio.enabled
         && let Some(b) = &vm.config.audio.backend
         && !backends.is_empty()
@@ -1087,6 +1140,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
     let win32_native_aio = win32_native_aio(vm, host, &qemu);
     Ok(Ctx {
         host,
+        host_cpus: crate::create::host_cpus(),
         qemu,
         audio_backend,
         sound: crate::os::sound_devices(),
@@ -1104,6 +1158,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
         headless: false,
         graphics_rom: graphics_rom(vm)?,
         arm64,
+        disk_qcow2_version: crate::vm::qcow2_version(&vm.disk()),
     })
 }
 
@@ -1120,11 +1175,17 @@ fn whpx_nested_virt_off(vm: &Vm, host: Host, qemu: &Path) -> bool {
 /// Whether an x86-64 VM's CPU lists the AVX-512 state components in CPUID leaf 0xD
 /// ([`qemu::avx512_xstate`]), from this host's facts, the VM's OpenCore image and `qemu`.
 fn avx512_xstate(vm: &Vm, host: Host, qemu: &Path) -> bool {
+    avx512_xstate_with(vm, host, qemu, || crate::opencore::holds_guest_kexts(vm))
+}
+
+/// [`avx512_xstate`], where whether the VM's OpenCore image holds the guest's kexts this
+/// reims-ctl carries is `kexts_held`'s answer.
+fn avx512_xstate_with(vm: &Vm, host: Host, qemu: &Path, kexts_held: impl FnOnce() -> bool) -> bool {
     vm.config.profile == Profile::Q35X86_64
         && qemu::avx512_xstate(
             matches!(vm.config.profile.accel(host), "kvm" | "whpx"),
             crate::host::avx512_xstate_offsets(),
-            || crate::opencore::holds_guest_kexts(vm),
+            kexts_held,
             || crate::install::cpu_has_property(qemu, "x-avx512-xstate") == Some(true),
         )
 }
@@ -1226,10 +1287,11 @@ pub fn trim_aux(vm: &Vm) -> Result<()> {
         .with_context(|| format!("write {}", trimmed.display()))
 }
 
-/// The invocation `start` would run, with QEMU's real path where it is installed, of the VM as
-/// the start runs it ([`as_started`]); with `headless`, as `start --headless` runs it
-/// ([`Ctx::headless`]). Refused, as `start` is, where this reims-ctl was updated
-/// since it started: the command would give the installed QEMU this build's option ROM
+/// The invocation `start` would run, with QEMU's real path where it is installed, of the VM as the
+/// start runs it ([`as_started`]), after its [`prepare`] has renewed the guest's kexts in its
+/// OpenCore image ([`crate::opencore::holds_guest_kexts_once_prepared`]); with `headless`, as
+/// `start --headless` runs it ([`Ctx::headless`]). Refused, as `start` is, where this reims-ctl was
+/// updated since it started: the command would give the installed QEMU this build's option ROM
 /// ([`crate::update::refuse_replaced`]).
 ///
 /// The files of reims-ctl's own that the command names are made as a start makes them, so it runs
@@ -1238,9 +1300,16 @@ pub fn trim_aux(vm: &Vm) -> Result<()> {
 /// `aux.img` can't be trimmed still has its command, as one whose QEMU isn't installed does; its
 /// start says why.
 pub fn invocation_for_print(vm: &Vm, host: Host, headless: bool) -> Result<Invocation> {
+    started_for_print(vm, host, headless).map(|(inv, _)| inv)
+}
+
+/// [`invocation_for_print`], with `vm` as the start runs it ([`as_started`]), which a script of
+/// `reims-ctl command` is written from with the command ([`script_inputs`]).
+pub fn started_for_print(vm: &Vm, host: Host, headless: bool) -> Result<(Invocation, Vm)> {
     crate::update::refuse_replaced()?;
     let _ = trim_aux(vm);
-    let vm = &as_started(vm, host, &crate::gpu::probes);
+    let started = as_started(vm, host, &crate::gpu::probes);
+    let vm = &started;
     let ctx = context(vm, host).unwrap_or_else(|_| {
         let qemu = crate::install::qemu_binary_or_default(vm.config.profile);
         let whpx_nested_virt_off = whpx_nested_virt_off(vm, host, &qemu);
@@ -1252,8 +1321,9 @@ pub fn invocation_for_print(vm: &Vm, host: Host, headless: bool) -> Result<Invoc
         let win32_native_aio = win32_native_aio(vm, host, &qemu);
         Ctx {
             host,
+            host_cpus: crate::create::host_cpus(),
             qemu,
-            audio_backend: crate::install::default_audio_backend(&[]),
+            audio_backend: default_audio_backend(vm, &[]),
             sound: crate::os::sound_devices(),
             nested_vmx: crate::host::kvm_nested_vmx(),
             whpx_nested_virt_off,
@@ -1276,9 +1346,19 @@ pub fn invocation_for_print(vm: &Vm, host: Host, headless: bool) -> Result<Invoc
                 )
                 .unwrap_or_default(),
             }),
+            disk_qcow2_version: crate::vm::qcow2_version(&vm.disk()),
         }
     });
-    qemu::invocation(vm, &Ctx { headless, ..ctx })
+    // With the guest's kexts its OpenCore image holds once the start's prepare has renewed it.
+    let held = || crate::opencore::holds_guest_kexts_once_prepared(vm);
+    let avx512_xstate = avx512_xstate_with(vm, host, &ctx.qemu, held);
+    let ctx = Ctx {
+        headless,
+        avx512_xstate,
+        ..ctx
+    };
+    let inv = qemu::invocation(vm, &ctx)?;
+    Ok((inv, started))
 }
 
 /// `vm` as its start runs it, with what the start changes first, which only the start saves in
@@ -1377,8 +1457,11 @@ pub fn other_using(
 /// (`vm::qmp_socket_outside`), so another VM's socket in the runtime directory stays. Deleted
 /// here, the second QEMU would lock a new file and run on the disks the first one writes, which
 /// on macOS, where QEMU locks no image, nothing else stops.
-fn prepare_run(vm: &Vm, sock: &Path) -> Result<()> {
+fn prepare_run(vm: &Vm, sock: &Path, incoming: bool) -> Result<()> {
     crate::vm::check_socket_path(sock)?;
+    if !incoming && crate::first_boot::left(vm) {
+        crate::vm::check_socket_path(&crate::first_boot::socket(vm))?;
+    }
     std::fs::create_dir_all(vm.logs_dir())?;
     rotate(&vm.qemu_log());
     if vm.config.logs.enabled {
@@ -1487,6 +1570,9 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
         }
     }
     // Keep the OpenCore image intact while resuming an incoming QEMU VM.
+    // The processor About This Mac names, from this host's CPU (processor.rs) and the vCPUs the
+    // VM gets on this host (crate::create::vm_cpus): after any new image, which reims-util makes
+    // with OpenCore's own pick.
     if vm.config.profile == Profile::Q35X86_64
         && !vm
             .config
@@ -1495,14 +1581,24 @@ pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
             .any(|arg| arg == "-incoming" || arg.starts_with("-incoming="))
     {
         let brand = crate::host::cpu_brand();
-        let value = crate::processor::processor_type(brand.as_deref(), vm.config.cpus);
+        let cpus = crate::create::vm_cpus(vm.config.cpus, crate::create::host_cpus());
+        let value = crate::processor::processor_type(brand.as_deref(), cpus);
         match crate::opencore::match_processor_type(vm, value) {
             Ok(crate::opencore::ProcessorTypeChange::Written { .. }) => {
-                if let Some(family) = crate::processor::family_name(value) {
-                    progress(&format!(
-                        "its OpenCore image now names the processor {family}, this host's family, in About This Mac"
-                    ));
-                }
+                let own = crate::processor::names_the_hosts_family(brand.as_deref(), cpus);
+                progress(&match crate::processor::family_name(value) {
+                    Some(family) if own => format!(
+                        "its OpenCore image now names the processor {family}, this host's \
+                         family, in About This Mac"
+                    ),
+                    Some(family) => format!(
+                        "its OpenCore image now names the processor {family} in About This \
+                         Mac, the one family Apple names at {cpus} vCPUs"
+                    ),
+                    None => "its OpenCore image now leaves the processor's name in About This \
+                             Mac to OpenCore, as this host's CPU states no family Apple names"
+                        .to_string(),
+                })
             }
             Ok(crate::opencore::ProcessorTypeChange::Kept) => {}
             Err(e) => w.push(format!(
@@ -1649,9 +1745,10 @@ pub enum Launch {
 /// user scope of its own ([`scope_unit`]), so the cgroup v2 CPU controller weighs the VM against
 /// other cgroups, not against the processes of the cgroup that started it: there, a build at
 /// nice 0 beside a QEMU that ananicy-cpp gives nice 9 (its `Heavy_CPU` type, as CachyOS has it)
-/// takes nine shares of the CPU for each of QEMU's, and starved an x86-64 macOS guest until it
-/// could not answer an SSH login (docs/qemu.md, "Beside a build"). The scope's weight is the
-/// manager's default, and QEMU keeps its nice and policy, so no host policy changes.
+/// takes about seven and a half shares of the CPU for each of QEMU's (the kernel weighs nice 0
+/// at 1024 and nice 9 at 137), and starved an x86-64 macOS guest until it could not answer an
+/// SSH login (docs/qemu.md, "Beside a build"). The scope asks the weight
+/// [`SCOPE_CPU_WEIGHT`], and QEMU keeps its nice and policy, so no host policy changes.
 ///
 /// No scope where no user manager answers, nor where the caller runs outside it (an SSH or
 /// console login) and the manager does not linger: that manager stops its units when the user's
@@ -1684,9 +1781,43 @@ pub fn launch_note(name: &str, launch: &Launch) -> Option<String> {
     }
 }
 
+/// The CPU weight of the systemd user scope a VM's QEMU runs in ([`launched`]): 100, the
+/// default that the user's other units, a terminal's among them, have. Asking a weight is what
+/// counts: systemd then turns the CPU controller on in the scope's slice (below), so the VM's
+/// scope and a build's scope share the CPU equally while both want more than all of it, and
+/// the VM gets all of it that the build leaves; with none asked, the kernel weighed QEMU's
+/// threads against the build's one by one, by their nices. A higher weight takes the user's
+/// own work's time for the guest's.
+///
+/// **Measured** (2026-12-14, a Ryzen 7 8745H with 16 threads, root on iSCSI over a shared
+/// 1 GbE link, x86-64 macOS 26.7.2 on KVM with 8 vCPUs and the Radeon 780M, the boot
+/// harness's walk of the desktop and Safari's pages; QEMU at nice 13 and a cold
+/// `cargo xtask dist` at nice 0 beside it, each in a scope of its own in one slice, the
+/// weights of the kernel's nices that ananicy-cpp gives them on CachyOS; jobs `m3-max-101106`
+/// and `m3-max-101175`): alone, Safari scrolled at 60.1 frames a second with a largest frame
+/// gap of 21 to 24 ms. Beside the build with no weight asked it scrolled at 7.2 and 3.4 with
+/// gaps of 15.6 to 20.8 s, and at weight 100 at 49.9 and 47.5 with gaps of 633 and 697 ms,
+/// and its autoscroll had gaps of 124 and 192 ms. Higher weights closed more of the gaps: at
+/// 300 the scroll ran at 57.4 twice with gaps of 184 and 419 ms, and its autoscroll had gaps
+/// of 98 and 103 ms; at 1000 at 60.0 and 59.2 with gaps of 64 and 70 ms, and at 46.0 with
+/// 2435 ms while QEMU waited on the disk 31% of the time, and its autoscroll had gaps of 87 to
+/// 377 ms. They cost the user's build, which is why the scope asks no more than 100: the build
+/// took 136.8 to 138.0 s alone, 163.9 and 165.9 s beside the VM with no weight asked, 166.1 and
+/// 166.7 s at 100, 163.8 and 176.8 s at 300, and 170.6 to 208.1 s at 1000.
+///
+/// The weight takes effect where the user's manager has the CPU controller: systemd turns it on
+/// in a slice once a unit in it asks a weight. Measured on the host above, whose user manager
+/// had `cpu memory pids` in its `cgroup.subtree_control`: a slice of units asking none had
+/// `memory pids` in its own, and `cpu memory pids` from the moment a scope asking 100 or 1000
+/// started, whose `cpu.weight` then read that weight. Where the manager has no CPU controller
+/// the scope has no `cpu.weight`, and QEMU shares the CPU by nice as before (inferred: no host
+/// without it was read). A start logs which (`scope_weight_line`).
+pub const SCOPE_CPU_WEIGHT: u32 = 100;
+
 /// `inv` run as `launch` says: in a scope, through `systemd-run --user --scope`, which moves
 /// itself into the new unit and then executes QEMU in its own process, with the environment it
-/// was given, so QEMU keeps its pid, its environment and its detachment.
+/// was given, so QEMU keeps its pid, its environment and its detachment. The scope asks the
+/// CPU weight [`SCOPE_CPU_WEIGHT`].
 ///
 /// QEMU's program and arguments reach it as written, a path holding `$` among them, as a VM's
 /// directory may: a `systemd-run` of systemd `systemd_run` that takes `--expand-environment=`
@@ -1703,6 +1834,7 @@ pub fn launched(inv: Invocation, name: &str, launch: &Launch, systemd_run: u32) 
         "--collect".to_owned(),
         format!("--unit={unit}"),
         format!("--description=reims-ctl: {name}'s QEMU"),
+        format!("--property=CPUWeight={SCOPE_CPU_WEIGHT}"),
     ];
     if systemd_run >= EXPAND_ENVIRONMENT_FROM {
         args.push("--expand-environment=no".to_owned());
@@ -1716,6 +1848,27 @@ pub fn launched(inv: Invocation, name: &str, launch: &Launch, systemd_run: u32) 
         env: inv.env,
         unset: inv.unset,
         dirs: inv.dirs,
+    }
+}
+
+/// The line a start logs of its scope's CPU weight once QEMU runs: the `cpu.weight` of QEMU's
+/// cgroup, from `cgroup`, QEMU's `/proc/PID/cgroup`, whose `0::` line names its cgroup v2 path,
+/// and `weight`, which reads `cpu.weight` of a cgroup by that path. A cgroup with none, where
+/// the user's manager has no CPU controller, gets a warning ([`SCOPE_CPU_WEIGHT`]).
+#[cfg(any(target_os = "linux", test))]
+fn scope_weight_line(cgroup: Option<&str>, weight: impl Fn(&str) -> Option<String>) -> String {
+    let Some(path) = cgroup.and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::"))) else {
+        return "reims-ctl: QEMU's cgroup v2 path was not read, so its scope's CPU weight is not \
+                known"
+            .to_owned();
+    };
+    match weight(path) {
+        Some(w) => format!("reims-ctl: the scope's CPU weight is {}", w.trim()),
+        None => format!(
+            "warning: QEMU's cgroup {path} has no CPU weight: the user's systemd manager has no \
+             CPU controller to give its scope, so QEMU shares the CPU with the user's other \
+             processes by nice alone"
+        ),
     }
 }
 
@@ -1816,6 +1969,9 @@ pub struct Started {
     pub note: Option<String>,
     /// Whether a window shows the VM's screen on the host ([`start_window`]).
     pub window: StartWindow,
+    /// Whether QEMU runs an arm64 VM's first boot, which ends at the guest's reset and which
+    /// [`crate::first_boot::wait`] waits on.
+    pub first_boot: bool,
 }
 
 /// Where `vm`'s GPU is named by its driver's manifest alone, and QEMU's loader is limited to it
@@ -1957,7 +2113,9 @@ impl StartExtras {
 
 /// Starts the VM, and returns QEMU's pid once QMP answers; headless, with no window, where
 /// `headless` ([`Ctx::headless`]). A start Windows refused the VM's RAM runs once more after a
-/// wait ([`retry_after`]), telling `progress`.
+/// wait ([`retry_after`]), telling `progress`. An arm64 VM whose first boot is left is finished
+/// first, before QEMU runs ([`crate::first_boot::finish`]), and its QEMU then runs that boot,
+/// which ends at the guest's reset ([`Started::first_boot`]).
 pub fn start(
     vm: &Vm,
     host: Host,
@@ -1965,7 +2123,15 @@ pub fn start(
     extras: &StartExtras,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Started> {
-    start_with_args(vm, host, headless, extras, None, progress)
+    start_after_with_args(
+        vm,
+        host,
+        headless,
+        extras,
+        None,
+        &mut |_, _| Ok(()),
+        progress,
+    )
 }
 
 pub fn start_with_args(
@@ -1976,41 +2142,53 @@ pub fn start_with_args(
     incoming: Option<&[String]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Started> {
-    // An interface left open across an update would give the VM its own build's kexts and ROM,
-    // and start the update's QEMU.
-    crate::update::refuse_replaced()?;
-    if let Some(p) = pid(vm) {
-        bail!("{} already runs (pid {p})", vm.name());
-    }
-    crate::snapshot::refuse_cut_off(vm)?;
-    if let Some(other) = running_on_disk(vm)? {
-        bail!(
-            "{other} is running on {}'s disk, {}: stop it first. Two VMs on one disk corrupt it",
-            vm.name(),
-            crate::paths::tilde(&vm.disk())
-        );
-    }
-    preflight(vm, host)?;
-    let mut found = vm.clone();
-    refind_gpu(
-        &mut found,
+    start_after_with_args(
+        vm,
         host,
-        &crate::gpu::probes,
-        incoming.is_none(),
+        headless,
+        extras,
+        incoming,
+        &mut |_, _| Ok(()),
         progress,
-    )?;
-    // The frontend's own arguments and environment, for this start alone: after the GPU's
-    // move above is saved, so no save a start makes can carry them into vm.toml.
-    extras.apply(&mut found.config);
-    let vm = &found;
-    if vm.config.profile == Profile::VmappleArm64 {
-        crate::ambrosia::image()?;
-        trim_aux(vm)?;
-    }
+    )
+}
+
+/// [`start`], whose finish of an arm64 VM's first boot tells `go` how it went; an error of `go`
+/// ends the start there, before QEMU runs.
+pub fn start_after(
+    vm: &Vm,
+    host: Host,
+    headless: bool,
+    extras: &StartExtras,
+    go: &mut crate::first_boot::Go,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Started> {
+    start_after_with_args(vm, host, headless, extras, None, go, progress)
+}
+
+fn start_after_with_args(
+    vm: &Vm,
+    host: Host,
+    headless: bool,
+    extras: &StartExtras,
+    incoming: Option<&[String]>,
+    go: &mut crate::first_boot::Go,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Started> {
+    let ready = ready_to_run(vm, host, extras, incoming.is_some(), go, progress)?;
+    let (vm, left_copy) = (&ready.vm, ready.left_copy);
+    let first_boot = incoming.is_none()
+        && vm.config.profile == Profile::VmappleArm64
+        && crate::first_boot::left(vm);
     let ctx = Ctx {
         headless,
         ..context(vm, host)?
     };
+    // A VM asking for more vCPUs than this host has gets the host's count, said once; its
+    // settings keep what it asks for.
+    if let Some(note) = crate::create::cpus_note(vm.config.cpus, ctx.host_cpus) {
+        progress(&format!("the VM {note}"));
+    }
     let sock = vm.qmp_socket_made();
     let inv = qemu::invocation_at(vm, &ctx, incoming, &sock)?;
     let manager = UserManager::current();
@@ -2025,12 +2203,15 @@ pub fn start_with_args(
         )?;
     }
     let note = launch_note(vm.name(), &launch);
-    prepare_run(vm, &sock)?;
+    prepare_run(vm, &sock, incoming.is_some())?;
+    // The markers that keep the host's usbmuxd off the VM's iOS devices, before QEMU takes them.
+    crate::usb::hold_ios(Some(vm), &[]);
     let started = |pid, progress: &mut dyn FnMut(&str)| Started {
         pid,
         socket: sock.clone(),
         note: note.clone(),
         window: start_window(vm, &ctx, progress),
+        first_boot,
     };
 
     let mut tries = 0;
@@ -2040,13 +2221,7 @@ pub fn start_with_args(
             .create(true)
             .append(true)
             .open(vm.qemu_log())?;
-        writeln!(
-            log,
-            "reims-ctl {} started {} at {}",
-            env!("REIMS_CTL_VERSION"),
-            vm.name(),
-            now_stamp("%Y-%m-%d %H:%M:%S %z")
-        )?;
+        writeln!(log, "{}", start_line(vm))?;
         if qemu::headless(vm, &ctx) {
             writeln!(log, "{HEADLESS_START}")?;
         }
@@ -2092,7 +2267,21 @@ pub fn start_with_args(
         )
         .with_context(|| format!("incoming QEMU {:?} at {}", detached.pid(), sock.display()))?
         {
-            CameUp::Running(p) => return Ok(started(p, progress)),
+            CameUp::Running(p) => {
+                #[cfg(target_os = "linux")]
+                if matches!(launch, Launch::Scope(_)) {
+                    let cgroup = std::fs::read_to_string(format!("/proc/{p}/cgroup")).ok();
+                    let line = scope_weight_line(cgroup.as_deref(), |path| {
+                        std::fs::read_to_string(format!("/sys/fs/cgroup{path}/cpu.weight")).ok()
+                    });
+                    if let Ok(mut log) =
+                        std::fs::OpenOptions::new().append(true).open(vm.qemu_log())
+                    {
+                        let _ = writeln!(log, "{line}");
+                    }
+                }
+                return Ok(started(p, progress));
+            }
             CameUp::NotStarted => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
             CameUp::Exited => {
                 let log = tail(&vm.qemu_log(), 15);
@@ -2113,9 +2302,300 @@ pub fn start_with_args(
                     std::thread::sleep(wait);
                     continue 'start;
                 }
-                bail!("{}", exited_message(vm, &log, how));
+                bail!("{}", exited_message(vm, &log, how, left_copy));
             }
         }
+    }
+}
+
+/// What a start does with `vm` before it runs QEMU ([`start_after`]), and a script of
+/// `reims-ctl command` too ([`prepare_start`]): it refuses where this reims-ctl was updated since
+/// it started, where the VM runs, where a restore of it was cut off part way, where another VM
+/// runs on its disk, and where [`preflight`] refuses; it gives back the space its disk's image no
+/// longer uses ([`crate::compact::at_start`]); it finds its GPU's driver where the host has it
+/// now ([`refind_gpu`]), and adds `extras` for this start alone; and it trims an arm64 VM's
+/// auxiliary storage and finishes a first boot left, telling `go` how it went
+/// ([`crate::first_boot::finish`]).
+fn ready_to_run(
+    vm: &Vm,
+    host: Host,
+    extras: &StartExtras,
+    incoming: bool,
+    go: &mut crate::first_boot::Go,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Ready> {
+    // An interface left open across an update would give the VM its own build's kexts and ROM,
+    // and start the update's QEMU.
+    crate::update::refuse_replaced()?;
+    let starting = starting(vm)?;
+    if let Some(p) = pid(vm) {
+        if crate::first_boot::left(vm) {
+            bail!("{}", first_boot_runs(vm, p));
+        }
+        bail!("{} already runs (pid {p})", vm.name());
+    }
+    crate::snapshot::refuse_cut_off(vm)?;
+    if let Some(other) = running_on_disk(vm)? {
+        bail!(
+            "{other} is running on {}'s disk, {}: stop it first. Two VMs on one disk corrupt it",
+            vm.name(),
+            crate::paths::tilde(&vm.disk())
+        );
+    }
+    preflight(vm, host)?;
+    // Before QEMU opens the disk: give back the space its image holds that the guest no longer
+    // uses, where that frees at least what the copy writes. Skip during incoming restore.
+    let left_copy = if incoming {
+        false
+    } else {
+        crate::compact::at_start(vm, progress)?
+    };
+    // Its GPU's driver where the host has it now, saved where it moved (unless incoming).
+    let mut found = vm.clone();
+    refind_gpu(&mut found, host, &crate::gpu::probes, !incoming, progress)?;
+    // The frontend's own arguments and environment, for this start alone: after the GPU's
+    // move above is saved, so no save a start makes can carry them into vm.toml.
+    extras.apply(&mut found.config);
+    let vm = &found;
+    if vm.config.profile == Profile::VmappleArm64 {
+        trim_aux(vm)?;
+        crate::first_boot::finish(vm, go, progress)?;
+        crate::ambrosia::image()?;
+    }
+    Ok(Ready {
+        vm: found,
+        left_copy,
+        _starting: starting,
+    })
+}
+
+/// What [`ready_to_run`] gives a start: the VM as it starts; whether the space its disk's image
+/// no longer used was given back by a copy ([`crate::compact::at_start`]); and the lock of an
+/// arm64 VM whose first boot is left ([`starting`]), held until the start ends.
+struct Ready {
+    vm: Vm,
+    left_copy: bool,
+    _starting: Option<std::fs::File>,
+}
+
+/// What a script of `reims-ctl command` runs before its QEMU, through `reims-ctl
+/// __prepare-start`, after the [`prepare`] a start runs first: what a start does before it runs
+/// QEMU ([`ready_to_run`]), with `extras`, the `--extra-args` and `--env` the script was written
+/// with; the stop where the command the start would run now is not the one the script was
+/// written from, `written_from` ([`script_is_current`]); and its QEMU log begun as a start begins
+/// it, with `command`, the script's QEMU command and its environment ([`begin_script_log`]). The
+/// script then runs QEMU in its own process, its output going to that log: so QEMU runs in no
+/// systemd user scope of its own, which a start gives it ([`launch`]), and nothing waits on an
+/// arm64 VM's first boot.
+pub fn prepare_start(
+    vm: &Vm,
+    host: Host,
+    headless: bool,
+    extras: &StartExtras,
+    written_from: &str,
+    command: &Invocation,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let ready = ready_to_run(vm, host, extras, false, &mut |_, _| Ok(()), progress)?;
+    let vm = &ready.vm;
+    let ctx = Ctx {
+        headless,
+        ..context(vm, host)?
+    };
+    script_is_current(vm, &qemu::invocation(vm, &ctx)?, written_from, headless)?;
+    // A VM asking for more vCPUs than this host has gets the host's count, said as a start says
+    // it.
+    if let Some(note) = crate::create::cpus_note(vm.config.cpus, ctx.host_cpus) {
+        progress(&format!("the VM {note}"));
+    }
+    // The markers that keep the host's usbmuxd off the VM's iOS devices, before QEMU takes them.
+    crate::usb::hold_ios(Some(vm), &[]);
+    begin_script_log(vm, qemu::headless(vm, &ctx), command)
+}
+
+/// What a script of `reims-ctl command` is written from, which its `__prepare-start` sets against
+/// the same taken then ([`script_is_current`]): the form of `command`, the command a start of `vm`
+/// runs ([`command_form`]); then each of `vm`'s settings by its key in vm.toml, a table's as
+/// `table.key`, with the first 8 hex digits of its value's SHA-256. KEY=VALUE, comma-separated.
+pub fn script_inputs(vm: &Vm, command: &Invocation) -> String {
+    let mut inputs = vec![format!("command={}", command_form(command))];
+    let table = toml::to_string(&vm.config)
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .unwrap_or_default();
+    for (key, value) in &table {
+        match value {
+            toml::Value::Table(t) => {
+                for (k, v) in t {
+                    inputs.push(format!("{key}.{k}={}", sha256_hex(&v.to_string(), 8)));
+                }
+            }
+            v => inputs.push(format!("{key}={}", sha256_hex(&v.to_string(), 8))),
+        }
+    }
+    inputs.join(",")
+}
+
+/// The form of `command`, the command a start runs, in a script's inputs ([`script_inputs`]):
+/// the first 16 hex digits of the SHA-256 of its program, its arguments, and the variables it
+/// sets and removes. reims-ctl's version is no part of it: an update that changes nothing of
+/// the command leaves a script's form as it was.
+fn command_form(command: &Invocation) -> String {
+    let env = command.env.iter().map(|(k, v)| format!("{k}={v}"));
+    let env: Vec<String> = env.collect();
+    let form = format!(
+        "{}\x01{}\x01{}\x01{}",
+        command.program.to_string_lossy(),
+        command.args.join("\0"),
+        env.join("\0"),
+        command.unset.join("\0")
+    );
+    sha256_hex(&form, 16)
+}
+
+/// The first `n` hex digits of `s`'s SHA-256.
+fn sha256_hex(s: &str, n: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    hex[..n].to_string()
+}
+
+/// Whether a script of `reims-ctl command` written from `written_from` ([`script_inputs`]) still
+/// runs what a start of `vm` runs now, `now`: Ok where the command's form is the one it was
+/// written from, whatever else changed, so a script whose QEMU command its user changed runs as
+/// changed, for that command is never read here; else the stop, naming each of the VM's settings
+/// that changed since ([`stale_script`]), as a headless start's where `headless`.
+pub fn script_is_current(
+    vm: &Vm,
+    now: &Invocation,
+    written_from: &str,
+    headless: bool,
+) -> Result<()> {
+    let (then, current) = (inputs(written_from), inputs(&script_inputs(vm, now)));
+    if then.get("command") == current.get("command") {
+        return Ok(());
+    }
+    let keys: std::collections::BTreeSet<&String> = then.keys().chain(current.keys()).collect();
+    let changed: Vec<&str> = keys
+        .into_iter()
+        .filter(|k| *k != "command" && then.get(*k) != current.get(*k))
+        .map(String::as_str)
+        .collect();
+    bail!("{}", stale_script(vm.name(), headless, &changed))
+}
+
+/// A script's inputs ([`script_inputs`]), by name.
+fn inputs(written: &str) -> std::collections::BTreeMap<String, String> {
+    let pairs = written.split(',').filter_map(|kv| kv.split_once('='));
+    pairs.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// Why a script of `reims-ctl command` doesn't start the VM `name`: the command a start runs has
+/// changed since the script was written, with the settings `changed` since, by key, its OpenCore
+/// image's named as such; and how to get a new one, headless where `headless`.
+fn stale_script(name: &str, headless: bool, changed: &[&str]) -> String {
+    let settings: Vec<String> = changed
+        .iter()
+        .map(|k| match *k {
+            "q35.opencore" => format!("{k} (its OpenCore image)"),
+            _ => k.to_string(),
+        })
+        .collect();
+    let settings = settings.join(", ");
+    let these = if settings.is_empty() {
+        String::new()
+    } else {
+        format!(" These settings of {name}'s changed: {settings}.")
+    };
+    let headless = if headless { " --headless" } else { "" };
+    format!(
+        "this script was not run: the command reims-ctl start runs for {name} has changed since \
+         the script was printed.{these} Run `reims-ctl command {name}{headless}` to print a new \
+         script, then make your own edits to it again."
+    )
+}
+
+/// The line a script of `reims-ctl command` writes into the VM's QEMU log after the start line
+/// ([`begin_script_log`]).
+const SCRIPT_START: &str =
+    "reims-ctl: a script of reims-ctl command starts this QEMU, in the script's own process";
+
+/// Readies `vm`'s directory for a script's run of `command` as a start readies it
+/// ([`prepare_run`]), and writes the head a start writes into its QEMU log: the start line
+/// ([`start_line`]), the line of a headless start where `headless` ([`HEADLESS_START`]),
+/// [`SCRIPT_START`], and the command, before the line that ends the head.
+fn begin_script_log(vm: &Vm, headless: bool, command: &Invocation) -> Result<()> {
+    let sock = vm.qmp_socket_made();
+    prepare_run(vm, &sock, false)?;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(vm.qemu_log())?;
+    writeln!(log, "{}", start_line(vm))?;
+    if headless {
+        writeln!(log, "{HEADLESS_START}")?;
+    }
+    writeln!(log, "{SCRIPT_START}")?;
+    log.write_all(command.shell_script("the command").as_bytes())?;
+    writeln!(log, "----")?;
+    Ok(())
+}
+
+/// The line a start writes first into the VM's QEMU log: reims-ctl's version, the VM's name and
+/// the host's local time, as a report reads it.
+fn start_line(vm: &Vm) -> String {
+    format!(
+        "reims-ctl {} started {} at {}",
+        env!("REIMS_CTL_VERSION"),
+        vm.name(),
+        now_stamp("%Y-%m-%d %H:%M:%S %z")
+    )
+}
+
+/// The lock a start of an arm64 VM whose first boot is left holds from before it reads the VM's
+/// state until its QEMU runs or the start ends, in [`STARTING`] in the VM's directory: a second
+/// start, as a user's beside the start a waiting command runs after the guest reset the VM
+/// ([`crate::first_boot::wait`]), waits for it and then finds QEMU running, so no boot's end is
+/// finished twice, which would count a try twice. `None` for another VM, and where the VM's file
+/// system takes no lock.
+fn starting(vm: &Vm) -> Result<Option<std::fs::File>> {
+    if !crate::first_boot::left(vm) {
+        return Ok(None);
+    }
+    let path = vm.dir.join(STARTING);
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    Ok(f.lock().is_ok().then_some(f))
+}
+
+/// The file [`starting`] locks.
+const STARTING: &str = ".reims-ctl-starting";
+
+/// What a start of an arm64 VM whose first boot is left says where QEMU `p` runs it: a QEMU of
+/// this reims-ctl's ends as that boot does, and the start that waits on it, or the next, finishes
+/// the VM; an older reims-ctl's stays in Ambrosia after that boot, until it is stopped.
+fn first_boot_runs(vm: &Vm, p: i32) -> String {
+    let name = vm.name();
+    if crate::first_boot::waited_on(vm) {
+        format!(
+            "{name} already runs (pid {p}), in its first boot, whose QEMU ends as that boot does: \
+             the start waiting on it finishes the VM then, and where none waits, reims-ctl start \
+             {name} does"
+        )
+    } else {
+        format!(
+            "{name} already runs (pid {p}), in its first boot: once that boot has reset it into \
+             its firmware (Ambrosia's \"can't read the boot objects\"), stop it (reims-ctl stop \
+             {name}), and its next start finishes that boot"
+        )
     }
 }
 
@@ -2225,9 +2705,11 @@ pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 /// anything up. A stop with no `timeout` sends no request: it waits for the guest, its save
 /// prompts among it, as long as that takes.
 ///
-/// An arm64 VM in its first boot ([`first_boot_left`]) gets neither: that boot ends with no guest
-/// running to shut down, so the stop powers the VM off at once, saying why, and with no
-/// `timeout`, which powers nothing off, ends at once with an error saying the same.
+/// An arm64 VM in its first boot ([`crate::first_boot::left`]) gets neither: the stop powers the
+/// VM off at once, saying that its next start finishes what that boot did, and with no
+/// `timeout`, which powers nothing off, ends at once with an error saying the same. A stop there
+/// once waited out its timeout in Ambrosia, where an older reims-ctl's QEMU stays after that
+/// boot's reset, and blamed a question in the guest ([`NO_SHUTDOWN`]).
 ///
 /// So does a stop with no `timeout` of a VM QEMU paused because the host's disk is full
 /// ([`DiskFull`]), whose guest does not run to shut down: it asks QMP first, sending no keys,
@@ -2235,7 +2717,22 @@ pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 /// with an error naming the disk and the ways out where QEMU paused it. A stop with a `timeout`
 /// waits it out as for any guest that does not shut down, then powers the VM off, saying what
 /// that loses.
+///
+/// Stopped or not, the markers that keep the host's usbmuxd off the VM's iOS devices go where no
+/// running VM has them ([`crate::usb::hold_ios`]).
 pub fn stop(
+    vm: &Vm,
+    force: bool,
+    timeout: Option<Duration>,
+    progress: impl FnMut(&str),
+) -> Result<()> {
+    let stopped = stop_qemu(vm, force, timeout, progress);
+    crate::usb::hold_ios(None, &vm.config.usb);
+    stopped
+}
+
+/// [`stop`]'s work on QEMU.
+fn stop_qemu(
     vm: &Vm,
     force: bool,
     timeout: Option<Duration>,
@@ -2246,11 +2743,13 @@ pub fn stop(
         return Ok(());
     };
     let sock = vm.qmp_socket();
-    let first_boot = !force && first_boot_left(vm);
+    let first_boot = !force && crate::first_boot::left(vm);
     if first_boot && timeout.is_none() {
         bail!(
-            "{}. A forced stop powers it off; the finish then says whether the boot got that far",
-            first_boot_stop(vm)
+            "{}, and a stop with no timeout would wait for a shutdown that boot may never make: a \
+             forced stop powers it off, and reims-ctl start {} then finishes what that boot did",
+            first_boot_stop(vm),
+            vm.name()
         );
     }
     // Whether neither the keys nor the button reached the guest.
@@ -2332,8 +2831,9 @@ pub fn stop(
     match disk_full(vm, PAUSE_WAIT) {
         Ok(Some(f)) => progress(&f.lost(vm)),
         _ if first_boot => progress(&format!(
-            "{}. Powering off; the finish then says whether the boot got that far",
-            first_boot_stop(vm)
+            "{}. Powering it off; reims-ctl start {} then finishes what that boot did",
+            first_boot_stop(vm),
+            vm.name()
         )),
         _ if unasked => progress(UNASKED),
         _ if !force => progress(NO_SHUTDOWN),
@@ -2371,29 +2871,12 @@ fn request_stop(sock: &Path) -> Result<()> {
     qmp::run(sock, "qom-set", Some(stop_request())).map(drop)
 }
 
-/// Whether `vm` is an arm64 VM whose first boot is left to finish: the restore keeps its copies
-/// of the iBoot system container's partition and of the auxiliary storage in the VM's directory
-/// until `reims-restore finish-eacs` readies the VM after that boot (reims-restore's
-/// `pipeline::finish_eacs`, which looks for the same two files), so until then each boot of it
-/// is a first boot. That boot makes macOS's Data volume by EACS, which deletes the macOS
-/// LocalPolicy, and resets the VM, which then stops in Ambrosia, its firmware, until the finish
-/// puts the policy back (crates/reims-restore/docs/design.md): no guest runs there to shut down.
-fn first_boot_left(vm: &Vm) -> bool {
-    use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
-    [EACS_ISC, EACS_AUX]
-        .iter()
-        .all(|f| vm.dir.join(f).is_file())
-}
-
-/// What a stop says of an arm64 VM in its first boot ([`first_boot_left`]): what that boot does,
-/// and the step that readies the VM after it.
+/// What a stop says of an arm64 VM in its first boot ([`crate::first_boot::left`]): what that
+/// boot does.
 fn first_boot_stop(vm: &Vm) -> String {
     format!(
-        "{} is in its first boot: macOS makes its Data volume and then resets the VM, which stops \
-         in its firmware with no guest running to shut down until `reims-restore finish-eacs {}` \
-         readies it",
-        vm.name(),
-        crate::paths::tilde(&vm.dir)
+        "{} is in its first boot, in which macOS makes its Data volume and then resets the VM",
+        vm.name()
     )
 }
 
@@ -2554,9 +3037,11 @@ pub fn memory_note(name: &str, memory_mib: u64, room_mib: Option<u64>, how: RamR
 }
 
 /// What a start says where QEMU exited before it ran: `log`, the tail of QEMU's log, then what
-/// the VM's RAM needs where QEMU ended for want of host memory, `how` ([`memory_note`]), and the
-/// host port where QEMU could not forward one of the VM's ([`forward_note`]).
-fn exited_message(vm: &Vm, log: &str, how: Option<RamRefused>) -> String {
+/// the VM's RAM needs where QEMU ended for want of host memory, `how` ([`memory_note`]), the
+/// host port where QEMU could not forward one of the VM's ([`forward_note`]), and, where QEMU
+/// could not lock the VM's disk and the start found a copy an earlier start's compaction left
+/// (`left_copy`, [`crate::compact::at_start`]), that compaction's qemu-img as what may hold it.
+fn exited_message(vm: &Vm, log: &str, how: Option<RamRefused>, left_copy: bool) -> String {
     let mut said = format!("QEMU exited:\n{log}");
     if let Some(how) = how {
         let room = crate::os::memory_room_mib();
@@ -2573,7 +3058,28 @@ fn exited_message(vm: &Vm, log: &str, how: Option<RamRefused>) -> String {
             unprivileged_port_start(),
         ));
     }
+    if left_copy && disk_lock_refused(log, &vm.disk()) {
+        said.push('\n');
+        said.push_str(&format!(
+            "{}: its disk is locked, which a compaction an earlier start left running may hold: \
+             this start found that compaction's unfinished copy beside the disk. Its qemu-img \
+             lets go of the disk once it ends",
+            vm.name()
+        ));
+    }
     said
+}
+
+/// Whether `log`, the tail of QEMU's log, says QEMU could not take its lock on `disk`: QEMU ends
+/// a start so where another process holds the image (`Failed to get "write" lock`, then `Is
+/// another process using the image [PATH]?`, block/file-posix.c).
+fn disk_lock_refused(log: &str, disk: &Path) -> bool {
+    log.contains("Failed to get \"")
+        && log
+            .split("Is another process using the image [")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("]?").map(|(p, _)| p))
+            .any(|p| Path::new(p).file_name() == disk.file_name())
 }
 
 /// The host port a start's QEMU could not forward, from `log`, the tail of its log, as `network`
@@ -3642,7 +4148,7 @@ mod tests {
             crate::vm::Forward::parse(&format!("udp:127.0.0.1:{u}-:5353")).unwrap(),
         ];
         let log = qemu(&format!("tcp:127.0.0.1:{t}-:22"));
-        let said = exited_message(&vm, &log, None);
+        let said = exited_message(&vm, &log, None, false);
         assert!(
             said.starts_with(&format!("QEMU exited:\n{log}\n")),
             "{said}"
@@ -3654,7 +4160,8 @@ mod tests {
             )),
             "{said}"
         );
-        let said = exited_message(&vm, &qemu(&format!("udp:127.0.0.1:{u}-:5353")), None);
+        let log = qemu(&format!("udp:127.0.0.1:{u}-:5353"));
+        let said = exited_message(&vm, &log, None, false);
         assert!(
             said.contains(&format!(
                 "host port udp:127.0.0.1:{u}, which its forward udp:127.0.0.1:{u}-:5353 takes: \
@@ -3664,7 +4171,8 @@ mod tests {
         );
         vm.config.network.forwards.clear();
         vm.config.network.ssh_port = Some(t);
-        let said = exited_message(&vm, &qemu(&format!("tcp:127.0.0.1:{t}-:22")), None);
+        let log = qemu(&format!("tcp:127.0.0.1:{t}-:22"));
+        let said = exited_message(&vm, &log, None, false);
         assert!(
             said.contains(&format!(
                 "host port tcp:127.0.0.1:{t}, which its SSH port takes: {held}. reims-ctl set \
@@ -3677,11 +4185,59 @@ mod tests {
             "qemu: another error".to_string(),
         ] {
             assert_eq!(
-                exited_message(&vm, &log, None),
+                exited_message(&vm, &log, None, false),
                 format!("QEMU exited:\n{log}")
             );
         }
         drop((tcp, udp));
+    }
+
+    /// A start QEMU ended because it could not lock the VM's disk, where the start found the
+    /// unfinished copy of an earlier start's compaction, names that compaction's qemu-img as what
+    /// may hold the lock. Without that copy, or with the lock refused on another image, it adds
+    /// nothing to QEMU's lines.
+    #[test]
+    fn a_start_on_a_locked_disk_names_a_compaction_left_running() {
+        let config = r#"
+            name = "mac"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+        "#;
+        let vm = Vm {
+            dir: std::path::PathBuf::from("/vms/mac"),
+            config: toml::from_str(config).unwrap(),
+        };
+        // QEMU's lines as it ends such a start, with the time `-msg timestamp=on` puts first.
+        let locked = |image: &str| {
+            format!(
+                "2026-12-15T21:30:02.118303Z qemu-system-x86_64: -drive \
+                 id=disk,if=none,format=qcow2,file={image}: Failed to get \"write\" lock\nIs \
+                 another process using the image [{image}]?"
+            )
+        };
+        let log = locked("/vms/mac/disk.qcow2");
+        let note = "mac: its disk is locked, which a compaction an earlier start left running may \
+                    hold: this start found that compaction's unfinished copy beside the disk. Its \
+                    qemu-img lets go of the disk once it ends";
+        assert_eq!(
+            exited_message(&vm, &log, None, true),
+            format!("QEMU exited:\n{log}\n{note}")
+        );
+        assert_eq!(
+            exited_message(&vm, &log, None, false),
+            format!("QEMU exited:\n{log}")
+        );
+        let other = locked("/vms/mac/opencore.qcow2");
+        assert_eq!(
+            exited_message(&vm, &other, None, true),
+            format!("QEMU exited:\n{other}")
+        );
     }
 
     /// Why a host refuses a forward's port, as a bind of it answers: a port below Linux's
@@ -3957,6 +4513,7 @@ mod tests {
             "--collect",
             "--unit=reims-ctl-kv-26.scope",
             "--description=reims-ctl: kv-26's QEMU",
+            "--property=CPUWeight=100",
             "--expand-environment=no",
             "--",
             "/opt/qemu/bin/qemu-system-x86_64",
@@ -4008,6 +4565,35 @@ mod tests {
         assert_eq!(systemd_version("systemd 252 (252.39-1~deb12u1)"), 252);
         assert_eq!(systemd_version("systemd-run 1.0"), 0);
         assert_eq!(systemd_version(""), 0);
+    }
+
+    /// Once QEMU runs in its scope, a start logs the `cpu.weight` of QEMU's cgroup, found by the
+    /// cgroup v2 path in its `/proc/PID/cgroup`, and warns where that cgroup has none, as where
+    /// the user's manager has no CPU controller to give it.
+    #[test]
+    fn a_start_logs_its_scopes_cpu_weight_and_warns_where_there_is_none() {
+        let path = "/user.slice/user-1000.slice/user@1000.service/app.slice/reims-ctl-kv-26.scope";
+        let cgroup = format!("0::{path}\n");
+        let weight = |p: &str| (p == path).then(|| format!("{SCOPE_CPU_WEIGHT}\n"));
+        assert_eq!(
+            scope_weight_line(Some(&cgroup), weight),
+            "reims-ctl: the scope's CPU weight is 100"
+        );
+        assert_eq!(
+            scope_weight_line(Some(&cgroup), |_| None),
+            format!(
+                "warning: QEMU's cgroup {path} has no CPU weight: the user's systemd manager has \
+                 no CPU controller to give its scope, so QEMU shares the CPU with the user's \
+                 other processes by nice alone"
+            )
+        );
+        for unread in [None, Some("1:name=systemd:/user.slice\n")] {
+            assert_eq!(
+                scope_weight_line(unread, |_| Some("300".to_owned())),
+                "reims-ctl: QEMU's cgroup v2 path was not read, so its scope's CPU weight is not \
+                 known"
+            );
+        }
     }
 
     /// On Linux a start takes a scope of its own where the user's manager answers and outlasts
@@ -4484,7 +5070,7 @@ mod tests {
         assert_ne!(theirs, sock);
         std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
         std::fs::write(&theirs, "").unwrap();
-        prepare_run(&vm, &sock).unwrap();
+        prepare_run(&vm, &sock, false).unwrap();
         assert_eq!(std::fs::read_to_string(vm.pidfile()).unwrap(), "1234\n");
         assert!(sock.exists());
         assert!(theirs.exists());
@@ -4638,6 +5224,16 @@ mod tests {
                 dir: d,
                 config: toml::from_str(&config).unwrap(),
             };
+            FakeQemu::of(vm, status, full, refused)
+        }
+
+        /// A test QEMU running `vm`, its fake QMP answering as [`FakeQemu::refusing`]'s does.
+        fn of(
+            vm: Vm,
+            status: &'static str,
+            full: bool,
+            refused: &'static [&'static str],
+        ) -> FakeQemu {
             std::fs::create_dir_all(vm.qmp_socket().parent().unwrap()).unwrap();
             let status = std::sync::Arc::new(std::sync::Mutex::new(status));
             let qemu = std::sync::Arc::new(std::sync::Mutex::new(None::<TestQemuOf>));
@@ -4699,6 +5295,38 @@ mod tests {
         }
     }
 
+    /// An x86-64 VM is told once among its warnings where this host gives VMs no AES
+    /// instructions, and not where it gives them, or where its CPU flags can't be read; an arm64
+    /// VM is never told.
+    #[test]
+    fn a_host_without_aes_is_told_once_among_the_warnings() {
+        let env = crate::testenv::Env::new("aes-note");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = "name = \"t\"\nprofile = \"q35-x86_64\"\ncpus = 2\nmemory_mib = 4096\n\
+                      disk = \"disk.img\"\n[q35]\nopencore = \"opencore.img\"\n\
+                      firmware_code = \"OVMF_CODE.fd\"\nfirmware_vars = \"OVMF_VARS.fd\"\n";
+        let vm = Vm {
+            dir,
+            config: toml::from_str(config).unwrap(),
+        };
+        let linux = Host {
+            os: Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let told = |aes| {
+            let w = warnings_on(&vm, linux, aes);
+            w.iter().filter(|w| w.as_str() == AES_NOTE).count()
+        };
+        assert_eq!(told(Some(false)), 1);
+        assert_eq!(told(Some(true)), 0);
+        assert_eq!(told(None), 0);
+        let mut arm64 = vm.clone();
+        arm64.config.profile = Profile::VmappleArm64;
+        assert_eq!(aes_note(&arm64, Some(false)), None);
+        assert_eq!(aes_note(&vm, Some(false)).as_deref(), Some(AES_NOTE));
+    }
+
     /// A running VM whose start was headless says so in its state, with the command that shows
     /// its screen, as its QEMU log's head says ([`started_headless`]); one whose log has no such
     /// head, or the line only after its `----`, among QEMU's own lines, runs as any other.
@@ -4732,6 +5360,99 @@ mod tests {
         std::fs::remove_file(f.vm.qemu_log()).unwrap();
         assert!(!started_headless(&f.vm));
         assert_eq!(state_line(&f.vm, None, None), "stopped");
+    }
+
+    /// A script of reims-ctl command begins the VM's QEMU log as a start does, the earlier run's
+    /// log rotated: the start line, the line of a headless start, that a script starts this QEMU,
+    /// and the script's command with its environment, before the line that ends the head. The
+    /// VM's state reads that head as a start's.
+    #[test]
+    fn a_script_begins_the_qemu_log_as_a_start_does() {
+        let env = crate::testenv::Env::new("script-log");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let config = "name = \"t\"\nprofile = \"q35-x86_64\"\ncpus = 2\nmemory_mib = 4096\n\
+                      disk = \"disk.img\"\n[q35]\nopencore = \"opencore.img\"\n\
+                      firmware_code = \"OVMF_CODE.fd\"\nfirmware_vars = \"OVMF_VARS.fd\"\n";
+        let vm = Vm {
+            dir,
+            config: toml::from_str(config).unwrap(),
+        };
+        std::fs::write(vm.qemu_log(), "an earlier run\n").unwrap();
+        let command = Invocation {
+            program: "/q/qemu".into(),
+            args: vec!["-name".into(), "t".into()],
+            env: vec![("X".into(), "1 2".into())],
+            unset: vec!["Y".into()],
+            dirs: vec![],
+        };
+        begin_script_log(&vm, true, &command).unwrap();
+        let earlier = std::fs::read_to_string(vm.logs_dir().join("qemu.1.log")).unwrap();
+        assert_eq!(earlier, "an earlier run\n");
+        let log = std::fs::read_to_string(vm.qemu_log()).unwrap();
+        let (first, head) = log.split_once('\n').unwrap();
+        let start = format!("reims-ctl {} started t at ", env!("REIMS_CTL_VERSION"));
+        assert!(first.starts_with(&start), "{log}");
+        let written = format!(
+            "{HEADLESS_START}\n{SCRIPT_START}\n#!/bin/sh\n# the command\nunset Y\n\
+             export X='1 2'\nexec /q/qemu \\\n  -name t\n----\n"
+        );
+        assert_eq!(head, written);
+        assert!(started_headless(&vm));
+    }
+
+    /// A script of reims-ctl command runs while the command a start runs is the one it was
+    /// written from, whatever else of the VM's settings changed; where that command changed, it
+    /// stops, naming the settings that changed since by key, its OpenCore image's as such, or
+    /// none where only the command did, as an update can change it.
+    #[test]
+    fn a_script_stops_where_the_command_start_runs_changed_naming_the_settings() {
+        let config = "name = \"t\"\nprofile = \"q35-x86_64\"\ncpus = 2\nmemory_mib = 8192\n\
+                      disk = \"disk.img\"\n[q35]\nopencore = \"opencore.img\"\n\
+                      opencore_format = \"raw\"\nfirmware_code = \"OVMF_CODE.fd\"\n\
+                      firmware_vars = \"OVMF_VARS.fd\"\n";
+        let vm = Vm {
+            dir: "/v/t".into(),
+            config: toml::from_str(config).unwrap(),
+        };
+        let command = |args: &str| Invocation {
+            program: "/q/qemu".into(),
+            args: args.split(' ').map(String::from).collect(),
+            env: vec![],
+            unset: vec![],
+            dirs: vec![],
+        };
+        let then = command("-m 8G -drive file=opencore.img");
+        let written = script_inputs(&vm, &then);
+        assert!(script_is_current(&vm, &then, &written, false).is_ok());
+        // A setting its command does not take.
+        let mut timeout = vm.clone();
+        timeout.config.stop_timeout_secs = 30;
+        assert!(script_is_current(&timeout, &then, &written, false).is_ok());
+        // Its memory, and its OpenCore image made new.
+        let mut renewed = vm.clone();
+        renewed.config.memory_mib = 4096;
+        let q = renewed.config.q35.as_mut().unwrap();
+        q.opencore = "opencore.qcow2".into();
+        q.opencore_format = ImageFormat::Qcow2;
+        let now = command("-m 4G -drive file=opencore.qcow2");
+        let stop = script_is_current(&renewed, &now, &written, true).unwrap_err();
+        assert_eq!(
+            stop.to_string(),
+            "this script was not run: the command reims-ctl start runs for t has changed since \
+             the script was printed. These settings of t's changed: memory_mib, q35.opencore \
+             (its OpenCore image), q35.opencore_format. Run `reims-ctl command t --headless` to \
+             print a new script, then make your own edits to it again."
+        );
+        // A flag an update adds, with the same settings.
+        let updated = command("-m 8G -drive file=opencore.img -S");
+        let stop = script_is_current(&vm, &updated, &written, false).unwrap_err();
+        assert_eq!(
+            stop.to_string(),
+            "this script was not run: the command reims-ctl start runs for t has changed since \
+             the script was printed. Run `reims-ctl command t` to print a new script, then make \
+             your own edits to it again."
+        );
     }
 
     /// A VM that QEMU paused because the host's disk is full says so in its state, with the
@@ -5044,12 +5765,12 @@ mod tests {
         assert_eq!(request_at(None), None);
     }
 
-    /// A stop of an arm64 VM in its first boot, which reims-restore's finish has not readied yet
-    /// (its copies `isc.pre-eacs` and `aux.pre-eacs` in the VM's directory), sends the guest
-    /// nothing and powers the VM off at once, saying why: that boot makes macOS's Data volume
-    /// and resets the VM, which then stops in Ambrosia with no guest to shut down, and a stop
-    /// there waited out its timeout and blamed a question in the guest ([`NO_SHUTDOWN`]). With
-    /// no timeout, which powers nothing off, it ends at once with an error saying the same.
+    /// A stop of an arm64 VM in its first boot, which its start has not finished yet (the
+    /// restore's copies `isc.pre-eacs` and `aux.pre-eacs` in the VM's directory), sends the guest
+    /// nothing and powers the VM off at once, saying so and that its next start finishes what
+    /// that boot did: a stop there once waited out its timeout and blamed a question in the guest
+    /// ([`NO_SHUTDOWN`]). With no timeout, which powers nothing off, it ends at once with an
+    /// error saying the same.
     #[test]
     fn a_stop_in_an_arm64_vms_first_boot_says_so_and_waits_for_no_guest() {
         use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
@@ -5059,11 +5780,9 @@ mod tests {
                 std::fs::write(f.vm.dir.join(c), "").unwrap();
             }
             let said = format!(
-                "{} is in its first boot: macOS makes its Data volume and then resets the VM, \
-                 which stops in its firmware with no guest running to shut down until \
-                 `reims-restore finish-eacs {}` readies it",
-                f.vm.name(),
-                crate::paths::tilde(&f.vm.dir)
+                "{} is in its first boot, in which macOS makes its Data volume and then resets \
+                 the VM",
+                f.vm.name()
             );
             (f, said)
         };
@@ -5079,7 +5798,10 @@ mod tests {
         assert_eq!(
             steps,
             [
-                format!("{said}. Powering off; the finish then says whether the boot got that far"),
+                format!(
+                    "{said}. Powering it off; reims-ctl start {} then finishes what that boot did",
+                    f.vm.name()
+                ),
                 "powered off".to_string(),
             ]
         );
@@ -5092,12 +5814,164 @@ mod tests {
         assert_eq!(
             e,
             format!(
-                "{said}. A forced stop powers it off; the finish then says whether the boot got \
-                 that far"
+                "{said}, and a stop with no timeout would wait for a shutdown that boot may never \
+                 make: a forced stop powers it off, and reims-ctl start {} then finishes what \
+                 that boot did",
+                f.vm.name()
             )
         );
         assert!(f.commands().is_empty(), "{:?}", f.commands());
         assert!(runs);
+    }
+
+    /// An arm64 VM, `t`, of the tests' own restore (reims-restore's testkit) in `env`'s `vms/t`,
+    /// left for its first boot as a create leaves it; with its disk's table and its NVRAM. The
+    /// restore's copy of its disk, which every restore keeps to start the VM again from and the
+    /// testkit's restore leaves out (its 32 GiB sparse disk is read whole where no clone is
+    /// made), is a stand-in holding `the restored disk`, as reims-restore's own tests write it.
+    fn restored_vm(
+        env: &crate::testenv::Env,
+    ) -> (Vm, reims_restore::gpt::Table, reims_restore::aux::Nvram) {
+        let dir = env.root.join("vms/t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (t, n, _) = reims_restore::pipeline::testkit::restore_for_eacs(&dir);
+        std::fs::write(
+            dir.join(reims_restore::pipeline::EACS_DISK),
+            b"the restored disk",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::vm::CONFIG_FILE),
+            "name = \"t\"\nprofile = \"vmapple-arm64\"\ncpus = 2\nmemory_mib = 4096\n\
+             disk = \"disk.img\"\ndisk_format = \"raw\"\n\n[vmapple]\naux = \"aux.img\"\n\
+             ecid = \"0x7\"\n",
+        )
+        .unwrap();
+        let mut vm = Vm::load(&dir).unwrap();
+        vm.config.graphics = Some(Graphics::ReimsVgpu);
+        vm.config.audio.enabled = false;
+        (vm, t, n)
+    }
+
+    /// An arm64 Mac, where an arm64 VM's start refuses nothing of the host's.
+    fn arm64_mac() -> Host {
+        Host {
+            os: Os::Mac,
+            arch: crate::host::Arch::Aarch64,
+        }
+    }
+
+    /// An arm64 VM whose first boot made its Data volume and reset, which an older reims-ctl
+    /// left for its finish by hand (its QEMU stopped in Ambrosia, then stopped), is
+    /// finished by its next start before QEMU runs: the restore's copies go, the start says so,
+    /// and it goes on to start the VM, here as far as Ambrosia's image, which the tests do not
+    /// download.
+    #[test]
+    fn a_start_finishes_a_first_boot_an_older_reims_ctl_left() {
+        use reims_restore::pipeline::{EACS_AUX, EACS_DISK, EACS_ISC, testkit};
+        let env = crate::testenv::Env::new("first-boot-older");
+        let (vm, t, n) = restored_vm(&env);
+        testkit::boot_by_eacs(&vm.dir, &t, &n);
+        let mut said = Vec::new();
+        let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
+            said.push(s.to_string())
+        })
+        .unwrap_err();
+        assert_eq!(
+            said,
+            [
+                "macOS's first boot made its Data volume: the VM is finished, and starts again on \
+                 its own"
+            ]
+        );
+        assert!(
+            format!("{e:#}").starts_with("the tests download nothing"),
+            "{e:#}"
+        );
+        for f in [EACS_ISC, EACS_AUX, EACS_DISK] {
+            assert!(!vm.dir.join(f).exists(), "{f}");
+        }
+    }
+
+    /// An arm64 VM's first boot that `stop` powers off before macOS made its Data volume (here
+    /// after EACS deleted the restore's LocalPolicy, and the guest wrote its NVRAM) says so in
+    /// the VM's state, and its next start puts the VM back as the restore left it before QEMU
+    /// runs, saying what that loses, for one more first boot.
+    #[test]
+    fn a_first_boot_stopped_by_stop_starts_again_from_the_restore() {
+        use reims_restore::pipeline::{AUX_TRIMMED, EACS_AUX, EACS_TRIES, testkit};
+        let env = crate::testenv::Env::new("first-boot-stopped");
+        let (vm, t, n) = restored_vm(&env);
+        let restored_aux = std::fs::read(vm.dir.join(EACS_AUX)).unwrap();
+        testkit::write_isc(&vm.disk(), &t, &n, false);
+        testkit::guest_aux(&vm.dir, &n, 1);
+        let f = FakeQemu::of(vm.clone(), "running", false, &[]);
+        let mut steps = Vec::new();
+        stop(&f.vm, false, Some(Duration::from_secs(20)), |s| {
+            steps.push(s.to_string())
+        })
+        .unwrap();
+        assert_eq!(steps.last().map(String::as_str), Some("powered off"));
+        assert_eq!(
+            state_line(&vm, pid(&vm), None),
+            "stopped, its first boot unfinished: reims-ctl start t finishes it"
+        );
+        let mut said = Vec::new();
+        let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |s| {
+            said.push(s.to_string())
+        })
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").starts_with("the tests download nothing"),
+            "{e:#}"
+        );
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(
+                "macOS's first boot was cut short before it made its Data volume: the VM is back \
+                 as the restore left it for one more first boot (try 1 of 3), losing only what \
+                 that boot wrote"
+            ),
+            "{}",
+            said[0]
+        );
+        assert_eq!(
+            std::fs::read(vm.dir.join(AUX_TRIMMED)).unwrap(),
+            restored_aux
+        );
+        assert_eq!(
+            std::fs::read_to_string(vm.dir.join(EACS_TRIES)).unwrap(),
+            "1\n"
+        );
+        assert_eq!(std::fs::read(vm.disk()).unwrap(), b"the restored disk");
+    }
+
+    /// A start of an arm64 VM whose first boot runs, as an older reims-ctl's QEMU, which serves
+    /// no socket for a waiter, stays running in Ambrosia after that boot, refuses before it
+    /// finishes anything, naming the stop that lets its next start finish that boot.
+    #[test]
+    fn a_start_of_a_first_boot_that_runs_finishes_nothing() {
+        use reims_restore::pipeline::{EACS_AGAIN, EACS_AUX, EACS_DISK, EACS_ISC, EACS_TRIES};
+        let env = crate::testenv::Env::new("first-boot-runs");
+        let (vm, t, n) = restored_vm(&env);
+        reims_restore::pipeline::testkit::boot_by_eacs(&vm.dir, &t, &n);
+        let f = FakeQemu::of(vm.clone(), "running", false, &[]);
+        let p = pid(&f.vm).expect("the test QEMU's pid");
+        let e = start(&vm, arm64_mac(), true, &StartExtras::default(), &mut |_| {}).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            format!(
+                "t already runs (pid {p}), in its first boot: once that boot has reset it into its \
+                 firmware (Ambrosia's \"can't read the boot objects\"), stop it (reims-ctl stop \
+                 t), and its next start finishes that boot"
+            )
+        );
+        for c in [EACS_ISC, EACS_AUX, EACS_DISK] {
+            assert!(vm.dir.join(c).is_file(), "{c}");
+        }
+        for c in [EACS_TRIES, EACS_AGAIN] {
+            assert!(!vm.dir.join(c).exists(), "{c}");
+        }
     }
 
     /// A QMP socket's directory is made the user's alone, and one others may write into is

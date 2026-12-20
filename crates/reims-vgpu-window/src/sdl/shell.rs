@@ -8,7 +8,10 @@
 //! mode, else the first mode the display offers, else [`DEFAULT_MODE`], at one guest pixel per
 //! host point, shrunk to fit the screen ([`crate::geometry::initial_content_size`]), on whole
 //! pixels at the screen's scale, and never below [`MIN_CONTENT`]. Borderless
-//! (`REIMS_VGPU_WINDOW_BORDERLESS=1`), it fills its screen.
+//! (`REIMS_VGPU_WINDOW_BORDERLESS=1`), it fills its screen. Each
+//! `SDL_EVENT_WINDOW_DISPLAY_CHANGED`, and each change of the screens, tells the window the
+//! screen SDL has it on, titled or borderless (a borderless one at its opening too), and its
+//! display offers that screen's rate (`tell_screen`).
 //!
 //! **Following the guest's mode.** Until the person resizes it (an edge, tiling, maximizing or
 //! zooming, full screen), a windowed window follows the guest's mode: each mode change resizes its
@@ -39,7 +42,9 @@
 //! (`crate::grab`), and the window asks for it again then ([`Shell::held_changed`]). The title
 //! names the release chord while the grab holds the window's keyboard or a game's lock holds the
 //! pointer. Nothing holds the host's pointer but a game's lock and a drag gone on onto another
-//! display, so the window stays resizable and one click on another window leaves.
+//! display, so the window stays resizable and one click on another window leaves. Each gain and
+//! loss of the keyboard is logged at info, with whether SDL then holds the grab
+//! ([`Shell::log_focus`], `crate::grab::keyboard_line`).
 //!
 //! **The end.** At the display's end the window lets its input go, and the keyboard's grab with it
 //! ([`ended`]), and hides; SDL's window is
@@ -47,6 +52,7 @@
 //! swapchain and Vulkan surface go too ([`released`]), whichever of the two comes last.
 
 use std::cell::RefCell;
+use std::ffi::CStr;
 use std::sync::Arc;
 
 use sdl3_sys::everything::*;
@@ -56,7 +62,9 @@ use super::os::{self, Input};
 use super::{c_string, sdl_error};
 use crate::close::{self, Answer, Step};
 use crate::geometry::{self, Layout, Shape};
+use crate::grab::{self, KeyboardChange};
 use crate::handle::Window;
+use crate::host_drop::{DropBatch, DropPayload};
 
 /// The guest's mode a window is sized for before the guest sets one or the display offers one.
 pub(crate) const DEFAULT_MODE: (u16, u16) = (1920, 1080);
@@ -99,6 +107,8 @@ pub(crate) struct Shell {
     shown: Option<bool>,
     /// Its render thread has let its surface go.
     released: bool,
+    /// Files dropped on this window, being gathered to post (`crate::host_drop`).
+    batch: DropBatch,
 }
 
 /// What an OS made of a window that opened.
@@ -202,12 +212,15 @@ pub(crate) fn open(window: &Arc<Window>) {
             closed: false,
             shown: None,
             released: false,
+            batch: DropBatch::new(u32::try_from(window.port()).unwrap_or(u32::MAX)),
         });
     });
     with_shell(window.id(), |shell| {
         shell.relayout();
         shell.held_changed();
-        shell.tell_filled();
+        if borderless {
+            shell.tell_screen();
+        }
     });
     log::info!(
         target: "reims_vgpu_window",
@@ -314,7 +327,7 @@ pub(crate) fn screens_changed() {
                 os::screens_changed(shell);
             }
             shell.relayout();
-            shell.tell_filled();
+            shell.tell_screen();
         });
     }
 }
@@ -390,8 +403,10 @@ pub(crate) fn event(event: &SDL_Event) {
 }
 
 impl Shell {
-    /// Handles `event`, of type `kind`, for this window.
+    /// Handles `event`, of type `kind`, for this window; a gain or loss of the keyboard is logged
+    /// once the grab and the title have followed it ([`Shell::log_focus`]).
     fn event(&mut self, kind: u32, event: &SDL_Event) {
+        let focus = focus_of(kind);
         let held_changed = match kind {
             k if k == SDL_EVENT_WINDOW_RESIZED.0 => {
                 // SAFETY: a window event.
@@ -428,7 +443,7 @@ impl Shell {
             {
                 self.relayout();
                 if k == SDL_EVENT_WINDOW_DISPLAY_CHANGED.0 {
-                    self.tell_filled();
+                    self.tell_screen();
                 }
                 false
             }
@@ -462,6 +477,7 @@ impl Shell {
             }
             k if k == SDL_EVENT_DROP_BEGIN.0 => {
                 self.drop_batch.begin();
+                self.drop_begin();
                 false
             }
             k if k == SDL_EVENT_DROP_POSITION.0 => {
@@ -481,6 +497,7 @@ impl Shell {
                     self.drop_batch
                         .file(path, Some((f64::from(drop.x), f64::from(drop.y))));
                 }
+                self.drop_file(event);
                 false
             }
             k if k == SDL_EVENT_DROP_TEXT.0 => {
@@ -506,6 +523,7 @@ impl Shell {
                 ) {
                     crate::drop::submit(payload);
                 }
+                self.drop_complete(event);
                 false
             }
             _ => os::input_event(self, kind, event),
@@ -514,6 +532,80 @@ impl Shell {
         if held_changed {
             self.held_changed();
         }
+        if let Some(gained) = focus {
+            self.log_focus(gained);
+        }
+    }
+
+    /// Logs at info that the window gained the keyboard (`gained`) or lost it, with whether SDL
+    /// holds its keyboard grab then (`crate::grab::keyboard_line`): SDL takes the grab of a
+    /// window that asks for it as the window gains the keyboard, and lets it go as it loses it,
+    /// before it hands the event over (read from SDL 3.4.18's code, `SDL_SendWindowEvent`).
+    fn log_focus(&self, gained: bool) {
+        // SAFETY: the window is SDL's, on this thread.
+        let grabbed = unsafe { SDL_GetWindowKeyboardGrab(self.sdl) };
+        let change = KeyboardChange::Focus { gained, grabbed };
+        let (id, title) = (self.window.id(), self.window.title());
+        log::info!(
+            target: "reims_vgpu_window",
+            "{}",
+            grab::keyboard_line(id, title, crate::native::now(), change)
+        );
+    }
+
+    /// A drop of files onto this window begins: the batch starts empty (`crate::host_drop`),
+    /// where host-drop has an endpoint; without one the drop is ignored, as it was before.
+    fn drop_begin(&mut self) {
+        if crate::env::settings().host_drop_url.is_some() {
+            self.batch.begin();
+        }
+    }
+
+    /// A file fell on this window at the event's point: its path joins the batch. SDL owns the
+    /// event's string only until the next event (`event.drop.data`), so it is copied here, at
+    /// once; a path that is not UTF-8 is taken lossily.
+    fn drop_file(&mut self, event: &SDL_Event) {
+        if crate::env::settings().host_drop_url.is_none() {
+            return;
+        }
+        // SAFETY: a DROP_FILE event; its point and its path are SDL's, valid for this call.
+        let (x, y, data) = unsafe {
+            (
+                f64::from(event.drop.x),
+                f64::from(event.drop.y),
+                event.drop.data,
+            )
+        };
+        if data.is_null() {
+            return;
+        }
+        // SAFETY: `data` is SDL's NUL-terminated path for this event, copied out at once.
+        let path = unsafe { CStr::from_ptr(data) }
+            .to_string_lossy()
+            .into_owned();
+        self.batch.file(x, y, path);
+    }
+
+    /// A drop of files onto this window completed at the event's point: where the batch holds
+    /// files and host-drop has an endpoint, they are queued for host-drop's one worker to post
+    /// (`crate::host_drop::post`, which neither connects nor writes here), at their place over
+    /// this window's image now. A failed post is logged with the endpoint's status or I/O fault
+    /// alone: no token, no path.
+    fn drop_complete(&mut self, event: &SDL_Event) {
+        let settings = crate::env::settings();
+        let Some(url) = settings.host_drop_url.clone() else {
+            return;
+        };
+        // SAFETY: a DROP_COMPLETE event; its point is SDL's, valid for this call.
+        let (x, y) = unsafe { (f64::from(event.drop.x), f64::from(event.drop.y)) };
+        let Some(completed) = self.batch.complete(x, y) else {
+            return;
+        };
+        let Some(url) = crate::host_drop::parse_host_drop_url(&url) else {
+            return;
+        };
+        let payload = DropPayload::at(completed, &self.layout.image);
+        crate::host_drop::post(url, settings.host_drop_token.clone(), payload);
     }
 
     /// The person closed the window: the input lets go ([`os::Input::close_requested`]), and the
@@ -562,13 +654,23 @@ impl Shell {
         unsafe { SDL_SetWindowTitle(self.sdl, title.as_ptr()) };
     }
 
-    /// Tells a borderless window the host screen it fills now ([`Window::filled_screen`]), as its
-    /// OS places it ([`os::filled_screen`]): at its opening, when it moves to another screen
-    /// (`SDL_EVENT_WINDOW_DISPLAY_CHANGED`) and when the screens change. A titled window is told
-    /// nothing, and its display offers the rate of the screen it opened on alone.
-    fn tell_filled(&self) {
-        if crate::env::settings().borderless && !self.closed {
+    /// Tells the window the host screen it is on now, as its OS places it, where SDL says it moved
+    /// to another screen (`SDL_EVENT_WINDOW_DISPLAY_CHANGED`) and where the screens change, and
+    /// a borderless window at its opening too; at no other time. A borderless window is told the
+    /// screen it fills ([`Window::fills`], [`os::filled_screen`]), whose rates its display
+    /// offers; a titled one the screen it is on ([`Window::is_on`], [`os::screen_of`]), whose
+    /// rate alone its display offers. Until SDL first says the window moved, a titled window's
+    /// display offers the rate of the screen it opens on ([`crate::screens::screen_for_port`]).
+    /// On Wayland, SDL's answer is the output the compositor last said the window's surface
+    /// entered (SDL 3.4.18's `Wayland_GetDisplayForWindow`, read from its code).
+    fn tell_screen(&self) {
+        if self.closed {
+            return;
+        }
+        if crate::env::settings().borderless {
             self.window.fills(os::filled_screen(self));
+        } else {
+            self.window.is_on(os::screen_of(self));
         }
     }
 
@@ -676,6 +778,16 @@ pub(crate) fn refused(what: &str, title: &str) {
         "window {title:?}: {what}: {}",
         sdl_error()
     );
+}
+
+/// Whether an event of type `kind` gave the window the keyboard (`true`) or took it away; `None`
+/// for any other.
+fn focus_of(kind: u32) -> Option<bool> {
+    match kind {
+        k if k == SDL_EVENT_WINDOW_FOCUS_GAINED.0 => Some(true),
+        k if k == SDL_EVENT_WINDOW_FOCUS_LOST.0 => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether a window event of type `kind` shows the window to the person, or hides it: shown,

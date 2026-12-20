@@ -21,7 +21,7 @@
 //! metal2vulkan-runtime's `error/basis.rs`, [`RtRefusal::of_basis`]): Metal's own, documented or
 //! measured, under `rt-refused-metal`, and a rule of rt's own under `rt-refused-ours`, but for a
 //! heap texture's place that Metal's own rule refuses too, which is Metal's. The first of each of
-//! rt's kinds by its name in the boot diagnostics (`Draw-AttachmentRead`, `TextureCopy`,
+//! rt's kinds by its name in the boot diagnostics (`Draw-AttachmentRead-Written`, `TextureCopy`,
 //! `RenderPass`, `Limit-TextureSamples`, `Translation-Lowering`), whichever count it goes to,
 //! writes a line of its own too: rt's error as [`told`] gives it and, but for the translator's
 //! refusal, as it debugs, which carries the gap's fields, and what the call asked of rt where its
@@ -430,7 +430,7 @@ fn diagnosed(sel: &'static str, error: &rt::Error) {
 }
 
 /// Writes on stderr the process's first line of each kind of rt's refusals by its name in the
-/// boot diagnostics (`super::diag::refusal_name`: `Draw-AttachmentRead`, `TextureCopy`,
+/// boot diagnostics (`super::diag::refusal_name`: `Draw-AttachmentRead-Written`, `TextureCopy`,
 /// `RenderPass`, `Limit-TextureSamples`, `Translation-Lowering`), which the line of the first of
 /// its [`RtRefusal`] kind ([`refused_as`]) leaves out past that kind's first: [`detail_line`] of
 /// the call `sel`, rt's `error` and `what`, what the call asked of rt that rt's error does not
@@ -978,9 +978,10 @@ fn first(said: &[AtomicBool], at: usize) -> bool {
         .is_some_and(|said| !said.swap(true, Ordering::Relaxed))
 }
 
-/// Writes `line` on stderr in one write, so it never interleaves with another thread's.
+/// Writes `line` on stderr after its time, in one write, so it never interleaves with another
+/// thread's (`crate::core::logging::write_stderr`).
 pub(super) fn say(line: &str) {
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    crate::core::logging::write_stderr(line);
 }
 
 #[cfg(test)]
@@ -1278,7 +1279,10 @@ mod tests {
             assert_eq!(other_after, other, "{refusal:?}");
         }
         // A limit and a gap of rt's own basis stay under their own kinds.
-        let limit = rt::Error::Limit(rt::Limit::BlockIds);
+        let limit = rt::Error::Limit(rt::Limit::ObjectThreadgroups {
+            groups: [1, 1, 1],
+            max: 0,
+        });
         assert_eq!(limit.basis(), Some(Basis::Ours));
         assert_eq!(RtRefusal::of(&limit), RtRefusal::Limit);
         let gap = rt::Error::Unsupported(rt::Gap::ImageblockLength);

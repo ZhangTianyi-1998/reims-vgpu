@@ -74,6 +74,7 @@ pub fn run() -> Result<()> {
     ratatui::restore();
     stop_restores();
     stop_snapshots();
+    stop_compactions();
     result?;
     if app.update_requested {
         return run_update(app.update_channel);
@@ -109,6 +110,17 @@ fn stop_snapshots() {
         eprintln!(
             "warning: a snapshot being taken or restored did not stop within 2 minutes: check its \
              VM with reims-ctl snapshot list before you start it"
+        );
+    }
+}
+
+/// Stops the compactions of VMs' disks that starts run as the interface ends, and waits while
+/// each removes its copy, which leaves its disk as it was.
+fn stop_compactions() {
+    if !crate::compact::stop_all(Duration::from_secs(120)) {
+        eprintln!(
+            "warning: a compaction of a VM's disk did not stop within 2 minutes: its unfinished \
+             copy beside the disk is removed at the VM's next start"
         );
     }
 }
@@ -189,6 +201,9 @@ enum Msg {
     /// Whether QEMU has paused a running VM, by its name and QEMU's pid, because the host's disk
     /// is full, as its QMP socket answered, or why it did not answer (probe_paused).
     Paused(String, i32, Result<Option<runtime::DiskFull>, String>),
+    /// A line of the wait on an arm64 VM's first boot (watch_first_boot), which leaves the VM
+    /// free for other work, its stop among it.
+    FirstBoot(Level, String),
 }
 
 enum Overlay {
@@ -1024,6 +1039,11 @@ impl App {
                     r.paused = full;
                 }
             }
+            Msg::FirstBoot(level, line) => {
+                self.say(&line, level);
+                // Its QEMU ended, or runs again.
+                let _ = self.reload();
+            }
             Msg::Progress(vm, id, s) => {
                 self.say(&format!("{vm}: {s}"), Level::Info);
                 if let Some(Overlay::Form(_, f)) = &mut self.overlay
@@ -1580,6 +1600,7 @@ impl App {
         }
         // What runtime::warnings finds shows in the VM's details, not here.
         let host = self.host;
+        let tx = self.tx.clone();
         self.spawn(&vm.config.name.clone(), "starting", move |p| {
             // What the start did to its settings first, and why, follows the start's line.
             let mut vm = vm;
@@ -1593,6 +1614,9 @@ impl App {
                     Err(e) if said.is_empty() => return Err(e),
                     Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
                 };
+            if started.first_boot {
+                watch_first_boot(vm.clone(), host, tx);
+            }
             let mut s = started_line(vm.name(), started.pid, &started.window);
             for n in said.iter().chain(&warned).chain(&started.note) {
                 s.push_str("; ");
@@ -2128,9 +2152,8 @@ impl App {
         if self.offer_restart() {
             return;
         }
-        match runtime::invocation_for_print(&vm, self.host, false) {
-            Ok(inv) => {
-                let script = inv.shell_script(&cli::script_comment(&vm, false));
+        match cli::start_script(&vm, self.host, false, None, &[]) {
+            Ok(script) => {
                 self.overlay = Some(Overlay::Text {
                     title: format!(
                         "{}: the QEMU command  (w write launch.sh · y copy · Esc close)",
@@ -2600,11 +2623,9 @@ impl App {
                     let vm = create::create(spec, host, p)?;
                     if vm.config.profile == Profile::VmappleArm64 {
                         return Ok(format!(
-                            "created {} in {}: its macOS is restored · s starts it; after its \
-                             first boot, which makes its Data volume, stop it and run \
-                             reims-restore finish-eacs {}",
+                            "created {} in {}: its macOS is restored · s starts it, and its \
+                             first start makes its Data volume and starts it again",
                             vm.name(),
-                            paths::tilde(&vm.dir),
                             paths::tilde(&vm.dir)
                         ));
                     }
@@ -3466,6 +3487,28 @@ fn ssh_port_field(f: &Form) -> Result<Option<u16>> {
 /// on a host where no window can open, with why where reims-vgpu said (as for a GPU that presents
 /// to no window system of the desktop), or that its window has not shown yet, and the key that
 /// shows its screen in this terminal.
+/// Waits on the first boot of `vm`, which the interface's start just started, on a thread of its
+/// own, as the command line's start does ([`crate::first_boot::wait`]), telling the interface each
+/// line. The VM is not busy meanwhile, so it can be stopped; where the interface quits first, the
+/// VM's next start finishes it.
+fn watch_first_boot(vm: Vm, host: Host, tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let name = vm.name().to_string();
+        let say = |level, line: String| {
+            let _ = tx.send(Msg::FirstBoot(level, line));
+        };
+        let extras = runtime::StartExtras::default();
+        let waited = crate::first_boot::wait(&vm, host, false, &extras, &mut |s| {
+            say(Level::Info, format!("{name}: {s}"))
+        });
+        match waited {
+            Ok(Some(started)) => say(Level::Ok, started_line(&name, started.pid, &started.window)),
+            Ok(None) => {}
+            Err(e) => say(Level::Error, format!("{name}: {e:#}")),
+        }
+    });
+}
+
 fn started_line(name: &str, pid: i32, window: &StartWindow) -> String {
     let view = VmCommand::View.key();
     match window {
@@ -3649,8 +3692,8 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               you want to keep it. A restore cut off part way (a power cut, say) holds
               the VM until Enter on that snapshot finishes it. More in reims-ctl
               snapshot --help
-  c           show the QEMU command it runs, to write as launch.sh (w) or copy (y):
-              run it yourself, without reims-ctl
+  c           show a script that starts it as start does, with the QEMU command it
+              runs, to write as launch.sh (w) or copy (y)
   v           show a running VM's screen here, in the terminal, and use its keyboard and
               mouse from here: for a host with no screen or a VM started headless, over SSH
               too. Ctrl-] comes back
@@ -4899,6 +4942,7 @@ mod tests {
             id: "fffe:0001".into(),
             port: None,
             name: "Gadget Away".into(),
+            serial: None,
         }];
         vm.save().unwrap();
         let mut reg = Registry::default();

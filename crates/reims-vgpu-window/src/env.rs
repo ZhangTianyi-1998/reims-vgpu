@@ -25,6 +25,12 @@
 //! - `REIMS_VGPU_WINDOW_RELEASE_KEYS`: an additional release shortcut for SDL's windows on
 //!   Windows and Linux, such as `Ctrl+Shift+F12`. Reims-Go's capture shortcut plugin can supply
 //!   it through its own namespace. The built-in release chord remains available.
+//! - `REIMS_VGPU_WINDOW_HOST_DROP_URL`: `http://127.0.0.1:<port>/<path>` and nothing else (the
+//!   literal loopback address, a port in 1..=65535): files dropped on a guest window are posted
+//!   there (`crate::host_drop`). Any other value leaves host-drop off, logged once without the
+//!   value. Default: off.
+//! - `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN`: the bearer token such a post carries; empty is none.
+//!   Default: none.
 
 use std::sync::OnceLock;
 
@@ -51,6 +57,10 @@ const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_R
 
 /// Whether the window may grab the keyboard and lock the game pointer by default.
 pub const CAPTURE_DEFAULT: bool = true;
+/// The host-drop endpoint's variable.
+pub const HOST_DROP_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_URL";
+/// The host-drop post's bearer token's variable.
+pub const HOST_DROP_TOKEN_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_TOKEN";
 /// What the variables say.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -70,6 +80,32 @@ pub struct Settings {
     pub release_keys: Option<String>,
     /// Release input when the mouse leaves the SDL window.
     pub release_on_leave: bool,
+    /// Where files dropped on a guest window are posted, the loopback URL of
+    /// `REIMS_VGPU_WINDOW_HOST_DROP_URL`; `None` (host-drop off) when unset, empty, or not that
+    /// URL.
+    pub host_drop_url: Option<String>,
+    /// The bearer token such a post carries (`REIMS_VGPU_WINDOW_HOST_DROP_TOKEN`); `None` when
+    /// unset or empty. Its `Debug` writes nothing ([`HostDropToken`]).
+    pub host_drop_token: Option<HostDropToken>,
+}
+
+/// A host-drop post's bearer token ([`HOST_DROP_TOKEN_VAR`]). Its `Debug` writes nothing, so no
+/// `{:?}` of the settings ever shows the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostDropToken(String);
+
+impl HostDropToken {
+    /// The token, as the post's `Authorization` header carries it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HostDropToken {
+    /// Nothing: the token is never written by a `{:?}`.
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
 }
 
 impl Default for Settings {
@@ -83,6 +119,8 @@ impl Default for Settings {
             fixed_mode: false,
             release_keys: None,
             release_on_leave: false,
+            host_drop_url: None,
+            host_drop_token: None,
         }
     }
 }
@@ -130,6 +168,28 @@ pub fn parse_refresh_rate(value: Option<&str>) -> Option<u32> {
     (mhz > 0).then_some(mhz)
 }
 
+/// The host-drop endpoint a value names, spaces aside: the value itself where it is the
+/// loopback URL of [`HOST_DROP_URL_VAR`] ([`crate::host_drop::parse_host_drop_url`]), else
+/// `None` — unset, empty, or any other value, which [`settings`] logs once without it.
+fn host_drop_url(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    crate::host_drop::parse_host_drop_url(value).map(|_| value.to_owned())
+}
+
+/// The bearer token a value gives, spaces aside: `None` where unset or empty, and where it
+/// holds whitespace or a control (no such token can ride in a header).
+fn host_drop_token(value: Option<&str>) -> Option<HostDropToken> {
+    let token = value?.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        None
+    } else {
+        Some(HostDropToken(token.to_owned()))
+    }
+}
+
 /// Whether a switch's value turns it on.
 fn parse_switch(value: &str) -> bool {
     let value = value.trim();
@@ -167,6 +227,15 @@ pub fn settings() -> &'static Settings {
     SETTINGS.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
         let (borderless, screens) = (var(BORDERLESS_VAR), var(SCREENS_VAR));
+        let (drop_url, drop_token) = (var(HOST_DROP_URL_VAR), var(HOST_DROP_TOKEN_VAR));
+        let host_drop_url = host_drop_url(drop_url.as_deref());
+        // Read once, here: an unusable endpoint is logged once, and neither value is logged.
+        if drop_url.as_deref().is_some_and(|v| !v.trim().is_empty()) && host_drop_url.is_none() {
+            log::warn!(
+                target: "reims_vgpu_window",
+                "{HOST_DROP_URL_VAR} is not http://127.0.0.1:<port>/<path>: host-drop stays off"
+            );
+        }
         Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
@@ -176,6 +245,8 @@ pub fn settings() -> &'static Settings {
             release_on_leave: var(PLUGIN_RELEASE_ON_LEAVE_VAR)
                 .as_deref()
                 .is_some_and(parse_switch),
+            host_drop_token: host_drop_token(drop_token.as_deref()),
+            host_drop_url,
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })
@@ -245,6 +316,71 @@ mod tests {
             assert_eq!(parse_impl(Some(other)), WindowImpl::AppKit, "{other:?}");
         }
         assert_eq!(parse_impl(None), WindowImpl::AppKit);
+    }
+
+    /// The host-drop endpoint is the literal loopback URL, spaces aside; unset or empty is off
+    #[test]
+    fn the_host_drop_url_is_the_loopback_url_or_off() {
+        assert_eq!(host_drop_url(None), None);
+        assert_eq!(host_drop_url(Some("")), None);
+        assert_eq!(host_drop_url(Some("  ")), None);
+        assert_eq!(
+            host_drop_url(Some(" http://127.0.0.1:7311/host-drop ")),
+            Some("http://127.0.0.1:7311/host-drop".to_owned())
+        );
+        assert_eq!(
+            host_drop_url(Some("https://127.0.0.1:7311/host-drop")),
+            None
+        );
+        assert_eq!(host_drop_url(Some("http://localhost:7311/host-drop")), None);
+    }
+
+    /// The bearer token is the trimmed value; unset, empty, or holding whitespace is none
+    #[test]
+    fn the_host_drop_token_is_the_trimmed_value_or_none() {
+        assert_eq!(host_drop_token(None), None);
+        assert_eq!(host_drop_token(Some("")), None);
+        assert_eq!(host_drop_token(Some("  ")), None);
+        assert_eq!(
+            host_drop_token(Some(" sekrit ")),
+            Some(HostDropToken("sekrit".to_owned()))
+        );
+        assert_eq!(host_drop_token(Some("sek rit")), None);
+        assert_eq!(host_drop_token(Some("sek\trit")), None);
+    }
+
+    /// Every variable the window reads is named for the window: `REIMS_VGPU_WINDOW_*`
+    #[test]
+    fn every_variable_is_named_for_the_window() {
+        for name in [
+            BORDERLESS_VAR,
+            SCREENS_VAR,
+            IMPL_VAR,
+            REFRESH_RATE_VAR,
+            HOST_DROP_URL_VAR,
+            HOST_DROP_TOKEN_VAR,
+        ] {
+            assert!(name.starts_with("REIMS_VGPU_WINDOW_"), "{name}");
+        }
+        assert_eq!(HOST_DROP_URL_VAR, "REIMS_VGPU_WINDOW_HOST_DROP_URL");
+        assert_eq!(HOST_DROP_TOKEN_VAR, "REIMS_VGPU_WINDOW_HOST_DROP_TOKEN");
+    }
+
+    /// The token never shows in a `{:?}` of the settings, nor of itself
+    #[test]
+    fn the_token_never_shows_in_debug() {
+        let settings = Settings {
+            host_drop_url: Some("http://127.0.0.1:7311/host-drop".to_owned()),
+            host_drop_token: host_drop_token(Some("sekrit")),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.host_drop_token.as_ref().map(HostDropToken::as_str),
+            Some("sekrit")
+        );
+        let printed = format!("{settings:?} {:?}", settings.host_drop_token);
+        assert!(!printed.contains("sekrit"), "{printed}");
+        assert!(printed.contains("host_drop_token"), "{printed}");
     }
 
     /// The settings are read once and kept

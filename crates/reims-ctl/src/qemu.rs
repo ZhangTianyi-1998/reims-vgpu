@@ -15,7 +15,8 @@
 //! - user networking with virtio-net, an optional SSH port forward, and the host ports it
 //!   forwards into the guest ([`crate::vm::Forward`]); with networking off,
 //!   `-nic none`, without which QEMU gives the machine its default NIC on user networking (on
-//!   q35 an e1000e in the first free slot, 1, where the root port's address is);
+//!   q35 an e1000e in the first free slot, 1, where the root port's address is), and on
+//!   vmapple the VM's card still, on no backend ([`nic`]);
 //! - two virtio sound devices on the host's audio backend, which x86-64 macOS's AppleVirtIOSound
 //!   drives (docs/qemu.md, "x86-64 macOS guests: audio"): one with an output stream alone, since
 //!   the Media Source players of Apple's browser fail without an output device, and one with an
@@ -34,10 +35,11 @@
 //!
 //! The machine, `q35-x86_64`, follows the command line the x86-64 guests were measured on
 //! (docs/qemu.md): RAM as a shared memfd, which the library on Linux requires, allocated whole as
-//! QEMU starts (`prealloc`), so no guest-RAM fault runs on a vCPU: where the host backs shmem with
-//! transparent huge pages, such a fault allocates a huge page, compacting memory for it under the
-//! process's mmap lock, and stalled vCPUs for up to 1.8 s, the others queued behind it ("Linux
-//! hosts: guest RAM resident from the start" there); the keyboard and
+//! QEMU starts (`prealloc`), by as many threads as the host has CPUs (`prealloc-threads`), so no
+//! guest-RAM fault runs on a vCPU: where the host backs shmem with transparent huge pages, such a
+//! fault allocates a huge page, compacting memory for it under the process's mmap lock, and
+//! stalled vCPUs for up to 1.8 s, the others queued behind it ("Linux hosts: guest RAM resident
+//! from the start" there); the keyboard and
 //! tablet on a qemu-xhci controller, since on ICH9's EHCI the guest stops re-arming a device's
 //! interrupt transfers under GPU load and its input freezes, with the host's USB devices the VM's
 //! settings give it beside them ([`crate::usb`]); the host's whole disks its settings give it, on
@@ -103,7 +105,9 @@
 //! `vmapple-virtio-blk-pci` of its variant; virtio-net; reims-vgpu's own device,
 //! `reims-graphics-pci`, which has no option ROM there; and the configuration bundle reims-ctl
 //! carries ([`crate::prebuilt::ambrosia_bundle`]), loaded at 0x120000000, where Ambrosia reads
-//! it: its config.plist starts the device's driver module and adds the guest's kexts. The machine
+//! it: its config.plist starts the device's driver module and adds the guest's kexts. In the VM's
+//! first boot QEMU ends at the guest's reset (`-no-reboot`) and serves a second QMP socket, on
+//! which the start waits for that end ([`crate::first_boot`]). The machine
 //! has its own xHCI controller with a keyboard and a tablet, given on Linux the seven ports of an
 //! x86-64 VM's below by `-global` (the machine makes the controller itself), and its `uuid` is the
 //! VM's ECID, which the tickets of its macOS are bound to. It runs on HVF on a Mac, with the GIC in the kernel, on
@@ -190,8 +194,14 @@ pub fn run_dirs(vm: &Vm) -> Vec<RunDir> {
 
 pub struct Ctx {
     pub host: Host,
+    /// The CPUs this process may run on ([`crate::create::host_cpus`]): as many threads
+    /// preallocate a Linux VM's RAM as QEMU starts, and the VM gets at most as many vCPUs
+    /// ([`crate::create::vm_cpus`]).
+    pub host_cpus: u32,
     pub qemu: PathBuf,
-    /// The audio backend for a VM that names none.
+    /// The audio backend for a VM that names none, decided at the start from what answers on the
+    /// host then ([`crate::install::default_audio_backend`]); `none`, never read, for a VM that
+    /// names one or has audio off.
     pub audio_backend: String,
     /// The host's sound devices ([`sound_routing`]).
     pub sound: crate::os::SoundDevices,
@@ -239,6 +249,28 @@ pub struct Ctx {
     pub graphics_rom: PathBuf,
     /// What an arm64 VM boots on; None for an x86-64 VM.
     pub arm64: Option<Arm64Boot>,
+    /// The version in the header of the VM's system disk, where it is a qcow2 image
+    /// ([`crate::vm::qcow2_version`]): None for a raw disk or one whose header doesn't read. It
+    /// decides whether the disk keeps the clusters the guest TRIMs ([`keeps_trimmed_clusters`]).
+    pub disk_qcow2_version: Option<u32>,
+}
+
+/// Whether the system disk keeps each cluster the guest TRIMs, QEMU's qcow2 `discard-no-unref=on`
+/// beside `discard=unmap`. The cluster's L2 entry is marked to read as zeros and keeps its
+/// refcount, so the image keeps its place for the guest's next write there, and the TRIM goes on
+/// to the image's file, where Linux punches it out of the file (`fallocate`'s `PUNCH_HOLE`,
+/// QEMU's `block/file-posix.c`): the host gets its space back and the file keeps its length.
+/// Without the option a TRIM frees the cluster in the image, changing its refcount.
+///
+/// It holds for a qcow2 image of version 3 or later ([`Ctx::disk_qcow2_version`]), as every disk
+/// `create` makes is (qemu-img's default): QEMU refuses a version 2 image with the option
+/// (`block/qcow2.c`), and such a disk keeps the drive line it had. And on a Linux host alone for
+/// now: on Windows QEMU's `block/file-win32.c` punches no hole, and no Windows host has run the
+/// option.
+pub fn keeps_trimmed_clusters(c: &crate::vm::VmConfig, ctx: &Ctx) -> bool {
+    c.disk_format == crate::vm::ImageFormat::Qcow2
+        && ctx.disk_qcow2_version.is_some_and(|v| v >= 3)
+        && ctx.host.os == Os::Linux
 }
 
 /// Whether an x86-64 guest's CPU lists the AVX-512 state components in CPUID leaf 0xD while leaf
@@ -537,11 +569,10 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     push(&["-machine", &machine]);
     if c.profile.memfd_ram(ctx.host) {
-        // Resident from the start, made by as many threads as the guest has vCPUs (the module
-        // doc).
+        // Resident from the start, made by as many threads as the host has CPUs (the module doc).
         let backend = format!(
             "memory-backend-memfd,id=ram,size={mem},share=on,prealloc=on,prealloc-threads={}",
-            c.cpus
+            ctx.host_cpus
         );
         push(&["-object", &backend]);
     } else if c.profile.section_ram(ctx.host) {
@@ -615,10 +646,10 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         cpu.push_str(flag);
     }
     push(&["-cpu", &cpu]);
-    push(&[
-        "-smp",
-        &format!("{0},sockets=1,cores={0},threads=1", c.cpus),
-    ]);
+    // The vCPUs the VM gets on this host, each a core of one socket.
+    let cpus = crate::create::vm_cpus(c.cpus, ctx.host_cpus);
+    let smp = format!("{cpus},sockets=1,cores={cpus},threads=1");
+    push(&["-smp", &smp]);
     push(&[
         "-global",
         "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
@@ -747,18 +778,25 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             disk.push_str(",cache.direct=off,cache.no-flush=on");
         }
     }
-    let discard_opt = if is_raw_dev { "" } else { ",discard=unmap" };
     match q.controller() {
-        // On SATA's drive options: the guest's TRIMs are dropped, as SATA's are, since passed to
-        // the image they held the guest's disk for seconds on btrfs (docs/qemu.md, "x86-64 macOS
-        // guests: the disk on NVMe"). QEMU's NVMe controller needs a serial, and without an
-        // address takes slot 3, virtio-net's.
-        DiskController::Nvme => push(&[
-            "-drive",
-            &disk,
-            "-device",
-            "nvme,drive=disk,serial=reims-ctl,addr=0xa",
-        ]),
+        // The guest's TRIMs reach the image where it keeps their clusters
+        // ([`keeps_trimmed_clusters`]). Elsewhere they are dropped, as SATA's are, since passed
+        // to the image freeing their clusters they held the guest's disk for seconds on btrfs
+        // (docs/qemu.md, "x86-64 macOS guests: the disk on NVMe"). QEMU's NVMe controller needs
+        // a serial, and without an address takes slot 3, virtio-net's.
+        DiskController::Nvme => {
+            let drive = if keeps_trimmed_clusters(c, ctx) {
+                format!("{disk},discard=unmap,discard-no-unref=on")
+            } else {
+                disk
+            };
+            push(&[
+                "-drive",
+                &drive,
+                "-device",
+                "nvme,drive=disk,serial=reims-ctl,addr=0xa",
+            ])
+        }
         DiskController::Ahci => push(&[
             "-drive",
             &disk,
@@ -766,16 +804,26 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             &format!("ide-hd,bus=sata.{},drive=disk,rotation_rate=1", q.disk_port),
         ]),
         // At the first slot no other device takes, with `discard=unmap`, which passes the guest's
-        // TRIMs to the image and frees their space, and an iothread of its own (`io0`), which runs
-        // the disk's requests and their completions outside QEMU's main loop.
-        DiskController::Virtio => push(&[
-            "-object",
-            "iothread,id=io0",
-            "-drive",
-            &format!("{disk}{discard_opt}"),
-            "-device",
-            "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
-        ]),
+        // TRIMs to the image, which keeps their clusters where it can
+        // ([`keeps_trimmed_clusters`]) and frees them otherwise, and an iothread of its own
+        // (`io0`), which runs the disk's requests and their completions outside QEMU's main loop.
+        DiskController::Virtio => {
+            let trims = if is_raw_dev {
+                ""
+            } else if keeps_trimmed_clusters(c, ctx) {
+                ",discard=unmap,discard-no-unref=on"
+            } else {
+                ",discard=unmap"
+            };
+            push(&[
+                "-object",
+                "iothread,id=io0",
+                "-drive",
+                &format!("{disk}{trims}"),
+                "-device",
+                "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
+            ])
+        }
     }
     // The installer, on port 4, past OpenCore's, or on 5 past an AHCI disk on 4.
     if let Some(p) = q.installer.as_deref().map(|p| vm.path(p)) {
@@ -929,7 +977,8 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             &format!("memory-backend-ram,id=ram,size={mem},share=on"),
         ]);
     }
-    push(&["-smp", &c.cpus.to_string()]);
+    let cpus = crate::create::vm_cpus(c.cpus, ctx.host_cpus);
+    push(&["-smp", &cpus.to_string()]);
     push(&["-bios", &boot.ambrosia.to_string_lossy()]);
     let aux = optp(&vm.aux_trimmed());
     let disk = optp(&vm.disk());
@@ -948,16 +997,8 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         "-device",
         "vmapple-virtio-blk-pci,variant=root,drive=root",
     ]);
-    if c.network.enabled {
-        push(&["-netdev", &netdev(vm)]);
-        push(&[
-            "-device",
-            &format!(
-                "virtio-net-pci,netdev=net0,id=net0,mac={},romfile=",
-                c.network.mac
-            ),
-        ]);
-    }
+    let card = nic(vm);
+    push(&card.iter().map(String::as_str).collect::<Vec<_>>());
     push(&[
         "-device",
         &format!(
@@ -973,7 +1014,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     // Sound only under KVM, the one accelerator an arm64 guest has booted with it on
     // (docs/qemu.md, "arm64 guests: audio"); under HVF and TCG the VM has none until a boot there
     // passes with it.
-    if c.audio.enabled && c.profile.accel(ctx.host) == "kvm" {
+    if has_sound(vm, ctx.host) {
         let sound = virtio_sound(vm, ctx, None);
         push(&sound.iter().map(String::as_str).collect::<Vec<_>>());
     }
@@ -995,6 +1036,30 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ),
     ]);
     Ok(())
+}
+
+/// An arm64 VM's network card, virtio-net with the VM's MAC and no option ROM, at the same place
+/// in the command line whether networking is on or off, so the guest finds it at the same address
+/// either way. With networking on, the card is on user networking ([`netdev`]). With networking
+/// off it is on no backend at all: QEMU drops what the guest sends on it and gives it nothing
+/// (`net/net.c`, a NIC without a peer), and warns of the card as it starts; `-nic none`
+/// ([`common`]) keeps QEMU's default NIC on user networking off the machine. macOS needs the card
+/// to start its display: arm64 macOS 27.3's time-sync clock manager takes its identity from an
+/// Ethernet interface, and with none its window server never starts (docs/qemu.md, "arm64
+/// guests: the network card").
+fn nic(vm: &Vm) -> Vec<String> {
+    let c = &vm.config;
+    let mut a: Vec<String> = Vec::new();
+    let mut peer = "";
+    if c.network.enabled {
+        a.push("-netdev".to_string());
+        a.push(netdev(vm));
+        peer = "netdev=net0,";
+    }
+    let mac = &c.network.mac;
+    a.push("-device".to_string());
+    a.push(format!("virtio-net-pci,{peer}id=net0,mac={mac},romfile="));
+    a
 }
 
 fn netdev(vm: &Vm) -> String {
@@ -1062,6 +1127,29 @@ fn virtio_sound(vm: &Vm, ctx: &Ctx, slots: Option<(&str, &str)>) -> Vec<String> 
     a
 }
 
+/// Whether `vm` started on `host` has sound devices: with audio on, an x86-64 VM does, and an
+/// arm64 VM under KVM alone (the module doc).
+pub fn has_sound(vm: &Vm, host: Host) -> bool {
+    let c = &vm.config;
+    c.audio.enabled && (c.profile == Profile::Q35X86_64 || c.profile.accel(host) == "kvm")
+}
+
+/// What a start says where its VM names no audio backend and `chosen`, the default, is `none`
+/// though `available`, its QEMU's backends, has one that reaches a host's sound server or device:
+/// none of them answers ([`crate::install::default_audio_backend`]), and the guest's sound
+/// devices are silent.
+pub fn silent_note(chosen: &str, available: &[String]) -> Option<String> {
+    let reaches = |a: &String| a == "sdl" || crate::install::HOST_SOUND.contains(&a.as_str());
+    if chosen != "none" || !available.iter().any(reaches) {
+        return None;
+    }
+    Some(
+        "this host has no sound server or device that answers (PipeWire, PulseAudio or ALSA), so \
+         the VM's sound devices play and record silence: start it again once one runs for sound"
+            .into(),
+    )
+}
+
 /// What a start says of the VM's sound where [`sound_routing`] changes it.
 pub fn sound_note(backend: &str, devices: crate::os::SoundDevices) -> Option<String> {
     match sound_routing(backend, devices) {
@@ -1107,6 +1195,8 @@ pub fn opens_window(vm: &Vm, ctx: &Ctx) -> bool {
 fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>, socket: &Path) -> Result<()> {
     let c = &vm.config;
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+    // With networking off, no default NIC; an arm64 VM keeps its own card, on no backend
+    // ([`nic`]).
     if !c.network.enabled {
         push(&["-nic", "none"]);
     }
@@ -1120,6 +1210,18 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>, socket: &Path) -> Result<()> 
     }
     push(&["-monitor", "none"]);
     push(&["-qmp", &format!("unix:{},server=on,wait=off", optp(socket))]);
+    // An arm64 VM's first boot ends at the guest's reset, which its start waits for on a socket
+    // of its own (crate::first_boot).
+    if c.profile == Profile::VmappleArm64 && crate::first_boot::left(vm) {
+        push(&[
+            "-qmp",
+            &format!(
+                "unix:{},server=on,wait=off",
+                optp(&crate::first_boot::socket(vm))
+            ),
+            "-no-reboot",
+        ]);
+    }
     push(&["-trace", SHUTDOWN_TRACE]);
     push(&["-pidfile", &vm.pidfile().to_string_lossy()]);
     Ok(())
@@ -1169,23 +1271,75 @@ impl Invocation {
         }
         s.push_str("exec ");
         s.push_str(&quote(&self.program.to_string_lossy()));
-        let mut i = 0;
-        while i < self.args.len() {
+        for flag in flags(&self.args) {
             s.push_str(" \\\n  ");
-            s.push_str(&quote(&self.args[i]));
-            if self.args[i].starts_with('-')
-                && i + 1 < self.args.len()
-                && !self.args[i + 1].starts_with('-')
-            {
-                s.push(' ');
-                s.push_str(&quote(&self.args[i + 1]));
-                i += 1;
-            }
-            i += 1;
+            s.push_str(&flag);
         }
         s.push('\n');
         s
     }
+
+    /// A shell script that starts the VM as `reims-ctl start` does with this command, which
+    /// `reims-ctl command` prints: `comment` at its head; then `ready`, the reims-ctl command that
+    /// readies the VM as a start does and writes the head of its QEMU log, given this command's
+    /// environment and the command itself as its last arguments, which ends the script where it
+    /// fails; then QEMU, in `dir`, with this environment, its output going to `log`. That
+    /// readying makes the run directories, as a start does.
+    pub fn start_script(&self, comment: &str, ready: &[String], dir: &Path, log: &Path) -> String {
+        let mut s = String::from("#!/bin/sh\n");
+        for line in comment.lines() {
+            s.push_str("# ");
+            s.push_str(line);
+            s.push('\n');
+        }
+        s.push_str("set -- ");
+        s.push_str(&quote(&self.program.to_string_lossy()));
+        for flag in flags(&self.args) {
+            s.push_str(" \\\n  ");
+            s.push_str(&flag);
+        }
+        s.push('\n');
+        let mut readies: Vec<String> = ready.iter().map(|a| quote(a)).collect();
+        for (k, v) in &self.env {
+            readies.push("--set".into());
+            readies.push(quote(&format!("{k}={v}")));
+        }
+        for k in &self.unset {
+            readies.push("--unset".into());
+            readies.push(quote(k));
+        }
+        s.push_str(&format!("{} -- \"$@\" || exit\n", readies.join(" ")));
+        for k in &self.unset {
+            s.push_str(&format!("unset {k}\n"));
+        }
+        for (k, v) in &self.env {
+            s.push_str(&format!("export {k}={}\n", quote(v)));
+        }
+        let dir = quote(&dir.to_string_lossy());
+        s.push_str(&format!("cd {dir} || exit\n"));
+        let log = quote(&log.to_string_lossy());
+        s.push_str(&format!("exec \"$@\" >> {log} 2>&1\n"));
+        s
+    }
+}
+
+/// `args` as flags, quoted for a shell ([`quote`]): each option with the value after it, where
+/// one follows that does not start with `-`, and any other argument alone. The printed scripts
+/// write them one a line ([`Invocation::shell_script`], [`Invocation::start_script`]).
+pub fn flags(args: &[String]) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let mut flag = quote(&args[i]);
+        if args[i].starts_with('-') && i + 1 < args.len() && !args[i + 1].starts_with('-') {
+            flag.push(' ');
+            flag.push_str(&quote(&args[i + 1]));
+            i += 1;
+        }
+        flags.push(flag);
+        i += 1;
+    }
+    flags
 }
 
 pub fn quote(s: &str) -> String {
@@ -1263,6 +1417,7 @@ pub(crate) mod tests {
     pub(crate) fn ctx(host: Host) -> Ctx {
         Ctx {
             host,
+            host_cpus: 16,
             qemu: "/q/bin/qemu".into(),
             audio_backend: "pipewire".into(),
             sound: crate::os::SoundDevices {
@@ -1283,6 +1438,7 @@ pub(crate) mod tests {
             headless: false,
             graphics_rom: "/d/firmware/ReimsGraphics-0123456789abcdef.rom".into(),
             arm64: None,
+            disk_qcow2_version: Some(3),
         }
     }
 
@@ -1686,7 +1842,18 @@ pub(crate) mod tests {
         vm.config.network.enabled = false;
         let inv = invocation(&vm, &arm64_ctx(mac())).unwrap();
         assert!(has(&inv.args, &["-nic", "none"]));
-        assert!(!inv.args.iter().any(|a| a.starts_with("virtio-net-pci")));
+        assert!(
+            has(
+                &inv.args,
+                &[
+                    "-device",
+                    "virtio-net-pci,id=net0,mac=52:54:00:aa:bb:cc,romfile="
+                ]
+            ),
+            "{:?}",
+            inv.args
+        );
+        assert!(!inv.args.iter().any(|a| a == "-netdev"));
 
         let mut svga = arm64_vm();
         svga.config.graphics = Some(Graphics::VmwareSvga);
@@ -1696,6 +1863,7 @@ pub(crate) mod tests {
             id: "1234:5678".into(),
             port: None,
             name: String::new(),
+            serial: None,
         }];
         let e = invocation(&usb, &arm64_ctx(mac())).unwrap_err();
         assert_eq!(e.to_string(), crate::usb::ONLY);
@@ -1716,11 +1884,13 @@ pub(crate) mod tests {
                 id: "1050:0407".into(),
                 port: None,
                 name: "Yubico YubiKey".into(),
+                serial: None,
             },
             UsbDevice {
                 id: "0403:6001".into(),
                 port: Some("3-2.1".into()),
                 name: "FTDI FT232R".into(),
+                serial: None,
             },
         ];
         for host in [arm_linux, linux()] {
@@ -1789,7 +1959,7 @@ pub(crate) mod tests {
             "-machine",
             "q35,sata=off,memory-backend=ram,dump-guest-core=off,max-ram-below-4g=1G",
             "-object",
-            "memory-backend-memfd,id=ram,size=12288M,share=on,prealloc=on,prealloc-threads=6",
+            "memory-backend-memfd,id=ram,size=12288M,share=on,prealloc=on,prealloc-threads=16",
             "-accel",
             "kvm",
             "-m",
@@ -1949,7 +2119,7 @@ pub(crate) mod tests {
             ][..],
             &[
                 "-object",
-                "memory-backend-memfd,id=ram,size=12288M,share=on,prealloc=on,prealloc-threads=6",
+                "memory-backend-memfd,id=ram,size=12288M,share=on,prealloc=on,prealloc-threads=16",
             ],
             &["-accel", "kvm", "-m", "12288M"],
             &["-smp", "6,sockets=1,cores=6,threads=1"],
@@ -2007,6 +2177,53 @@ pub(crate) mod tests {
         assert!(!inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
     }
 
+    /// A Linux VM's RAM is preallocated by as many threads as the host has CPUs, whatever the
+    /// guest's vCPUs: the prealloc runs before any vCPU does, and QEMU takes at most the host's
+    /// online CPUs, 32, and one thread for each 64 MiB of the RAM (`util/oslib-posix.c`).
+    #[test]
+    fn a_linux_vms_ram_is_preallocated_on_the_hosts_cpus() {
+        let vm = q35_vm();
+        let c = Ctx {
+            host_cpus: 20,
+            ..ctx(linux())
+        };
+        let a = invocation(&vm, &c).unwrap().args;
+        let backend =
+            "memory-backend-memfd,id=ram,size=12288M,share=on,prealloc=on,prealloc-threads=20";
+        assert!(has(&a, &["-object", backend]), "{a:?}");
+        assert!(has(&a, &["-smp", "6,sockets=1,cores=6,threads=1"]), "{a:?}");
+    }
+
+    /// A VM asking for more vCPUs than the host's process may run on gets the host's count, its
+    /// topology made for that count: an x86-64 VM of 16 on a host of 7 gets 7 cores of one
+    /// socket, and one on a host of 16 all 16; an arm64 VM of 4 on a host of 3 gets 3.
+    #[test]
+    fn a_vm_asking_above_the_hosts_cpus_gets_the_hosts_count() {
+        let mut vm = q35_vm();
+        vm.config.cpus = 16;
+        let c = Ctx {
+            host_cpus: 7,
+            ..ctx(linux())
+        };
+        let a = invocation(&vm, &c).unwrap().args;
+        assert!(has(&a, &["-smp", "7,sockets=1,cores=7,threads=1"]), "{a:?}");
+        let c = Ctx {
+            host_cpus: 16,
+            ..ctx(linux())
+        };
+        let a = invocation(&vm, &c).unwrap().args;
+        assert!(
+            has(&a, &["-smp", "16,sockets=1,cores=16,threads=1"]),
+            "{a:?}"
+        );
+        let c = Ctx {
+            host_cpus: 3,
+            ..arm64_ctx(linux())
+        };
+        let a = invocation(&arm64_vm(), &c).unwrap().args;
+        assert!(has(&a, &["-smp", "3"]), "{a:?}");
+    }
+
     /// The host's USB devices a VM is given are on its xHCI controller after the keyboard and
     /// the tablet, each by its IDs, and by its port where it was chosen beside a twin; with any
     /// given, a second controller is there from the start, at slot 9, idle.
@@ -2018,11 +2235,13 @@ pub(crate) mod tests {
                 id: "1050:0407".into(),
                 port: None,
                 name: "Yubico YubiKey".into(),
+                serial: None,
             },
             UsbDevice {
                 id: "0403:6001".into(),
                 port: Some("3-2.1".into()),
                 name: "FTDI FT232R".into(),
+                serial: None,
             },
         ];
         let a = invocation(&vm, &ctx(linux())).unwrap().args;
@@ -2100,6 +2319,7 @@ pub(crate) mod tests {
             id: format!("1050:{i:04x}"),
             port: None,
             name: String::new(),
+            serial: None,
         };
         let max = crate::usb::devices_max(Profile::Q35X86_64);
         for n in [5, 7, 11, 13, max] {
@@ -2248,6 +2468,42 @@ pub(crate) mod tests {
         assert!(e.contains(crate::disks::ONLY), "{e}");
     }
 
+    /// An arm64 VM in its first boot, which the restore's copies in its directory mark
+    /// (`isc.pre-eacs` and `aux.pre-eacs`), ends at its guest's reset rather than booting again
+    /// (`-no-reboot`), and its QEMU serves a second QMP socket beside the VM's own, the one a
+    /// start waits on for that end; a VM past its first boot has neither.
+    #[test]
+    fn an_arm64_first_boot_ends_at_its_reset_with_a_socket_to_wait_on() {
+        use reims_restore::pipeline::{EACS_AUX, EACS_ISC};
+        let dir = crate::testenv::SocketDir::new("first-boot-args");
+        let mut vm = arm64_vm();
+        vm.dir = dir.0.clone();
+        let qmps = |args: &[String]| -> Vec<String> {
+            args.windows(2)
+                .filter(|w| w[0] == "-qmp")
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        let qmp = |s: &Path| format!("unix:{},server=on,wait=off", optp(s));
+        let finished = invocation(&vm, &arm64_ctx(mac())).unwrap();
+        assert!(!finished.args.iter().any(|a| a == "-no-reboot"));
+        assert_eq!(qmps(&finished.args), [qmp(&vm.qmp_socket_made())]);
+        for f in [EACS_ISC, EACS_AUX] {
+            std::fs::write(vm.dir.join(f), "").unwrap();
+        }
+        let first = invocation(&vm, &arm64_ctx(mac())).unwrap();
+        assert!(
+            first.args.iter().any(|a| a == "-no-reboot"),
+            "{:?}",
+            first.args
+        );
+        let waiter = vm.qmp_socket_made().with_extension("fb");
+        assert_eq!(
+            qmps(&first.args),
+            [qmp(&vm.qmp_socket_made()), qmp(&waiter)]
+        );
+    }
+
     #[test]
     fn arm64_vm_on_windows_uses_tcg_and_section_ram() {
         let win = Host {
@@ -2317,6 +2573,49 @@ pub(crate) mod tests {
         assert!(!a.iter().any(|x| x == "-netdev" || x.contains("net-pci")));
         let a = invocation(&q35_vm(), &ctx(linux())).unwrap().args;
         assert!(!a.iter().any(|x| x == "-nic"));
+    }
+
+    /// With networking off nothing in a VM's command line reaches the host or its network,
+    /// whatever SSH port and forwards the VM keeps for when it is on, on every profile and host:
+    /// no netdev, no `-net`, no `-nic` but `none` and no option naming a netdev or a forward. An
+    /// arm64 VM keeps one card, virtio-net, on no backend; an x86-64 VM has none.
+    #[test]
+    fn network_off_reaches_nothing() {
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        let mut q35 = q35_vm();
+        let mut arm = arm64_vm();
+        for vm in [&mut q35, &mut arm] {
+            vm.config.network.enabled = false;
+            vm.config.network.ssh_port = Some(2326);
+            vm.config.network.forwards = vec![
+                Forward::parse("tcp:0.0.0.0:1445-:445").unwrap(),
+                Forward::parse("udp:127.0.0.1:5353-:5353").unwrap(),
+            ];
+        }
+        for (vm, cx, cards) in [
+            (&q35, ctx(linux()), 0),
+            (&q35, ctx(windows), 0),
+            (&arm, arm64_ctx(mac()), 1),
+            (&arm, arm64_ctx(linux()), 1),
+            (&arm, arm64_ctx(windows), 1),
+        ] {
+            let a = invocation(vm, &cx).unwrap().args;
+            for (i, x) in a.iter().enumerate() {
+                assert!(x != "-netdev" && x != "-net", "{x} in {a:?}");
+                for s in ["netdev=", "hostfwd", "guestfwd"] {
+                    assert!(!x.contains(s), "{x} in {a:?}");
+                }
+                if x == "-nic" {
+                    assert_eq!(a[i + 1], "none", "{a:?}");
+                }
+            }
+            assert!(has(&a, &["-nic", "none"]), "{a:?}");
+            let n = a.iter().filter(|x| x.contains("net-pci")).count();
+            assert_eq!(n, cards, "{a:?}");
+        }
     }
 
     /// The forwards a VM was given reach its user networking after the SSH forward, on
@@ -2864,8 +3163,39 @@ pub(crate) mod tests {
         }
     }
 
-    /// A disk on NVMe is on a controller of its own at slot 10, with SATA's drive options; with
-    /// no installer or host disks, AHCI is omitted and OpenCore attaches over NVMe at slot 11.
+    /// Where its VM names no backend and the default is `none` though QEMU has a backend for a
+    /// host's sound server or device, none of them answered, and the start says in one line that
+    /// the guest's sound devices are silent; not where one answered, nor where QEMU has none of
+    /// them. The VMs with sound devices: an x86-64 VM with audio on, and an arm64 VM under KVM.
+    #[test]
+    fn a_default_of_none_says_the_sound_is_silent() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pulse = v(&["none", "alsa", "pa"]);
+        let windows = v(&["none", "dbus", "dsound", "wav"]);
+        let note = silent_note("none", &pulse).unwrap();
+        assert!(note.contains("play and record silence"), "{note}");
+        assert!(!note.contains('\n'), "{note}");
+        assert!(silent_note("alsa", &pulse).is_none());
+        assert!(silent_note("none", &windows).is_none());
+        assert!(silent_note("dsound", &windows).is_none());
+
+        let arm_linux = Host {
+            os: Os::Linux,
+            arch: Arch::Aarch64,
+        };
+        let mut vm = q35_vm();
+        assert!(has_sound(&vm, linux()));
+        vm.config.audio.enabled = false;
+        assert!(!has_sound(&vm, linux()));
+        let mut vm = arm64_vm();
+        vm.config.audio.enabled = true;
+        assert!(has_sound(&vm, arm_linux));
+        assert!(!has_sound(&vm, mac()) && !has_sound(&vm, linux()));
+    }
+
+    /// A disk on NVMe is on a controller of its own at slot 10, and on a Linux host a qcow2
+    /// version 3 image takes the guest's TRIMs keeping their clusters; with no installer or host
+    /// disks, AHCI is omitted and OpenCore attaches over NVMe at slot 11.
     #[test]
     fn a_disk_on_nvme_has_a_controller_of_its_own() {
         let mut vm = q35_vm();
@@ -2886,7 +3216,7 @@ pub(crate) mod tests {
             &a,
             &[
                 "-drive",
-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M",
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,discard=unmap,discard-no-unref=on",
                 "-device",
                 "nvme,drive=disk,serial=reims-ctl,addr=0xa",
             ]
@@ -2930,7 +3260,8 @@ pub(crate) mod tests {
     }
 
     /// A disk moved to virtio is a virtio-blk device of its own, off the AHCI controller, with
-    /// SATA's drive options.
+    /// SATA's drive options, and on a Linux host a qcow2 version 3 image keeps the clusters the
+    /// guest TRIMs.
     #[test]
     fn a_disk_on_virtio_is_a_device_of_its_own() {
         let mut vm = q35_vm();
@@ -2942,7 +3273,7 @@ pub(crate) mod tests {
                 "-object",
                 "iothread,id=io0",
                 "-drive",
-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,discard=unmap",
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,discard=unmap,discard-no-unref=on",
                 "-device",
                 "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
             ]
@@ -2972,11 +3303,76 @@ pub(crate) mod tests {
                 "-object",
                 "iothread,id=io0",
                 "-drive",
-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,cache.no-flush=on,discard=unmap",
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,cache.no-flush=on,discard=unmap,discard-no-unref=on",
                 "-device",
                 "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
             ]
         ));
+    }
+
+    /// The system disk keeps the clusters the guest TRIMs only as a qcow2 image of version 3 on a
+    /// Linux host, on virtio and on NVMe. On Windows, at version 2, where its header doesn't read
+    /// and as a raw image, virtio passes the guest's TRIMs on to free their clusters and NVMe
+    /// drops them, as before: QEMU refuses a version 2 image with `discard-no-unref`.
+    #[test]
+    fn a_disk_keeps_trimmed_clusters_only_at_qcow2_v3_on_linux() {
+        let windows = Host {
+            os: Os::Windows,
+            arch: crate::host::Arch::X86_64,
+        };
+        let drive = |host: Host, version: Option<u32>, controller: DiskController, raw: bool| {
+            let mut vm = q35_vm();
+            vm.config.q35.as_mut().unwrap().disk_controller = Some(controller);
+            if raw {
+                vm.config.disk = "disk.img".into();
+                vm.config.disk_format = ImageFormat::Raw;
+            }
+            let c = Ctx {
+                disk_qcow2_version: version,
+                ..ctx(host)
+            };
+            let a = unix_paths(&invocation(&vm, &c).unwrap().args);
+            let disk: Vec<&String> = a.iter().filter(|x| x.starts_with("id=disk,")).collect();
+            assert_eq!(disk.len(), 1, "{a:?}");
+            disk[0].clone()
+        };
+        let qcow2 = "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M";
+        let raw = "id=disk,if=none,format=raw,file=/vms/t/disk.img";
+        assert_eq!(
+            drive(linux(), Some(3), DiskController::Virtio, false),
+            format!("{qcow2},discard=unmap,discard-no-unref=on")
+        );
+        assert_eq!(
+            drive(linux(), Some(3), DiskController::Nvme, false),
+            format!("{qcow2},discard=unmap,discard-no-unref=on")
+        );
+        for (host, version) in [(windows, Some(3)), (linux(), Some(2)), (linux(), None)] {
+            let at = format!("{host:?}, version {version:?}");
+            assert_eq!(
+                drive(host, version, DiskController::Virtio, false),
+                format!("{qcow2},discard=unmap"),
+                "{at}"
+            );
+            assert_eq!(
+                drive(host, version, DiskController::Nvme, false),
+                qcow2,
+                "{at}"
+            );
+        }
+        // A raw disk, whatever its first bytes read as.
+        for (host, version) in [(linux(), None), (linux(), Some(3)), (windows, None)] {
+            let at = format!("{host:?}, version {version:?}");
+            assert_eq!(
+                drive(host, version, DiskController::Virtio, true),
+                format!("{raw},discard=unmap"),
+                "{at}"
+            );
+            assert_eq!(
+                drive(host, version, DiskController::Nvme, true),
+                raw,
+                "{at}"
+            );
+        }
     }
 
     /// A qcow2 system disk's L2 cache may grow to 32 MiB on every host and controller, the image
@@ -3046,7 +3442,7 @@ pub(crate) mod tests {
             &a,
             &[
                 "-drive",
-                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,cache.no-flush=on"
+                "id=disk,if=none,format=qcow2,file=/vms/t/disk.qcow2,l2-cache-size=32M,cache.no-flush=on,discard=unmap,discard-no-unref=on"
             ]
         ));
     }
@@ -3599,6 +3995,35 @@ pub(crate) mod tests {
         assert!(vm.config.check().is_ok());
         let script = invocation(&vm, &ctx).unwrap().shell_script("");
         assert!(script.contains("\nexport _Ab_9='1 2'\n"), "{script}");
+    }
+
+    /// The script reims-ctl command prints starts the VM as a start does: it sets the command as
+    /// its arguments, has reims-ctl ready the VM with the command and its environment, ending
+    /// where that fails, then runs QEMU in the VM's directory with that environment, its output
+    /// going to the VM's QEMU log. The readying makes the run directories, so the script makes
+    /// none.
+    #[test]
+    fn a_start_script_readies_the_vm_through_reims_ctl_then_runs_qemu_into_its_log() {
+        let inv = Invocation {
+            program: "/q/qemu".into(),
+            args: vec!["-name".into(), "a b".into(), "-S".into()],
+            env: vec![("X".into(), "1 2".into())],
+            unset: vec!["Y".into()],
+            dirs: vec![RunDir {
+                path: "/v/a b/logs".into(),
+                private: false,
+            }],
+        };
+        let ready = ["/bin/reims-ctl", "__prepare-start", "t"];
+        let ready = ready.map(String::from);
+        let (dir, log) = (Path::new("/v/a b"), Path::new("/v/a b/logs/qemu.log"));
+        assert_eq!(
+            inv.start_script("hello", &ready, dir, log),
+            "#!/bin/sh\n# hello\nset -- /q/qemu \\\n  -name 'a b' \\\n  -S\n\
+             /bin/reims-ctl __prepare-start t --set 'X=1 2' --unset Y -- \"$@\" || exit\n\
+             unset Y\nexport X='1 2'\ncd '/v/a b' || exit\n\
+             exec \"$@\" >> '/v/a b/logs/qemu.log' 2>&1\n"
+        );
     }
 
     #[test]

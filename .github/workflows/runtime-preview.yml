@@ -263,8 +263,12 @@ jobs:
           # as an empty array rather than being dropped as an empty argument.
           $applied = @($env:APPLIED_PATCHES -split ',' | Where-Object { $_ })
           $full = $env:INCLUDE_FULL_SOURCES -eq 'true'
+          $runtimeSourceUrl = 'https://github.com/reims-go/reims-vgpu'
+          git -C $env:UPSTREAM_DIR remote set-url origin "$runtimeSourceUrl.git"
+          if ($LASTEXITCODE) { throw 'Could not set the official runtime source URL' }
           & ./packaging/windows-runtime/scripts/pack-runtime.ps1 `
             -ReimsRepo $env:UPSTREAM_DIR `
+            -RuntimeSourceUrl $runtimeSourceUrl `
             -UtilRepo $env:REIMS_UTIL_DIR `
             -Metal2VulkanRepo $env:METAL2VULKAN_DIR `
             -CargoHome $env:CARGO_HOME `

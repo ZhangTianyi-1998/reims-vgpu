@@ -1,17 +1,19 @@
 /*
- * RgfxSharedEvent: see RgfxSharedEvent.h. Our own ObjC++; no Apple private SPI.
+ * RgfxSharedEvent: see RgfxSharedEvent.h.
  */
 
 #import "RgfxSharedEvent.h"
 #import "RgfxUnsupported.h"
 #import "RgfxInterop.h"
 #import "RgfxMetalPrivate.h"
+#import <objc/runtime.h>
 
 #include "RgfxReplyReader.hpp"
 #include "RgfxSerializer.hpp"
 
 #include <mach/mach.h>
 
+#include <map>
 #include <mutex>
 
 // One pending notifyListener registration: the value at which the block fires, on the
@@ -30,6 +32,26 @@ RGFX_LOG_UNRECOGNIZED
 @end
 
 namespace {
+// IOSurfaceSharedEvent returns this event, so IOSurface's listener also reaches us.
+// On macOS 27.2.1 (M4 Pro) it has no dispatchQueue getter. Metal delivers both
+// immediate and deferred notifications on the queue given to initWithDispatchQueue:,
+// which the listener holds in _dispatchQueue. Read it only where it is a queue.
+dispatch_queue_t rgfxListenerQueue(MTLSharedEventListener *listener)
+{
+	if ([listener respondsToSelector:@selector(dispatchQueue)])
+		return listener.dispatchQueue;
+
+	Class cls = NSClassFromString(@"IOSurfaceSharedEventListener");
+	if (cls == Nil || ![listener isKindOfClass:cls])
+		return nil;
+	Ivar queue = class_getInstanceVariable(cls, "_dispatchQueue");
+	const char *type = queue != nullptr ? ivar_getTypeEncoding(queue) : nullptr;
+	if (type == nullptr || type[0] != '@')
+		return nil;
+	id value = object_getIvar(listener, queue);
+	return [value conformsToProtocol:@protocol(OS_dispatch_queue)] ? value : nil;
+}
+
 // This process's events by their ports, so an event made from one of them here is its alias:
 // weak, each removed as its event goes. The lock is never destroyed: an event may go while the
 // process exits.
@@ -69,7 +91,97 @@ bool rgfxSendRightOnly(mach_port_t port)
 		return false;
 	return (type & MACH_PORT_TYPE_SEND) != 0 && (type & MACH_PORT_TYPE_RECEIVE) == 0;
 }
+
+// The tokens this process holds for its events, where the kext names events by token
+// (RgfxShareEventByToken, RgfxTakeEventByToken), by the port of each: one reference of each,
+// taken out by the event of the port as it goes, which lets go of it once its port reference is
+// gone (rgfxTakeToken). Its lock is never destroyed, as gPortsLock is.
+std::mutex &gTokensLock = *new std::mutex();
+std::map<mach_port_t, IOSurfaceRef> &gTokens = *new std::map<mach_port_t, IOSurfaceRef>();
+
+// Holds `token` (a reference the caller hands over) for the event of `port`; where one is held
+// for it already, the one held stays and `token` is let go of.
+void rgfxHoldToken(mach_port_t port, IOSurfaceRef token)
+{
+	{
+		std::lock_guard<std::mutex> hold(gTokensLock);
+		if (gTokens.emplace(port, token).second)
+			return;
+	}
+	CFRelease(token);
+}
+
+// The token held for `port`'s event, taken out of the table: the caller's to let go of, after its
+// port reference. Null where none is held.
+IOSurfaceRef rgfxTakeToken(mach_port_t port)
+{
+	std::lock_guard<std::mutex> hold(gTokensLock);
+	auto it = gTokens.find(port);
+	if (it == gTokens.end())
+		return nullptr;
+	IOSurfaceRef token = it->second;
+	gTokens.erase(it);
+	return token;
+}
 } // namespace
+
+IOSurfaceRef RgfxNewSharedEventToken(void)
+{
+	NSDictionary *properties = @{
+		(id)kIOSurfaceBytesPerElement : @1,
+		(id)kIOSurfaceAllocSize : @4096,
+	};
+	return IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+}
+
+mach_port_t RgfxShareEventByToken(const RgfxEventTokenCalls *calls, uint64_t event, uint64_t listen)
+{
+	IOSurfaceRef token = RgfxNewSharedEventToken();
+	if (token == nullptr)
+		return MACH_PORT_NULL;
+	uint64_t status = ~0ull;
+	const kern_return_t kr =
+	    calls->exportToken(calls->context, event, listen, IOSurfaceGetID(token), &status);
+	mach_port_t port = MACH_PORT_NULL;
+	if (kr == KERN_SUCCESS && status == RGFX_STATUS_OK)
+		port = IOSurfaceCreateMachPort(token);
+	if (MACH_PORT_VALID(port))
+		rgfxHoldToken(port, token);
+	else
+		CFRelease(token);
+	return MACH_PORT_VALID(port) ? port : MACH_PORT_NULL;
+}
+
+bool RgfxTakeEventByToken(const RgfxEventTokenCalls *calls, mach_port_t port, uint64_t event,
+                          uint64_t *value)
+{
+	if (calls == nullptr)
+		return false;
+	// The kernel looks the port up in this task, and moves nothing: a port that is no
+	// IOSurface's answers no surface.
+	IOSurfaceRef token = IOSurfaceLookupFromMachPort(port);
+	if (token == nullptr)
+		return false;
+	const uint64_t listen = calls->listenQueue(calls->context);
+	uint64_t status = ~0ull, got = 0;
+	const kern_return_t kr =
+	    listen == 0 ? KERN_FAILURE
+	                : calls->importToken(calls->context, event, listen, IOSurfaceGetID(token),
+	                                     &status, &got);
+	if (kr != KERN_SUCCESS || status != RGFX_STATUS_OK) {
+		CFRelease(token);
+		return false;
+	}
+	rgfxHoldToken(port, token);
+	*value = got;
+	return true;
+}
+
+bool RgfxHoldsSharedEventToken(mach_port_t port)
+{
+	std::lock_guard<std::mutex> hold(gTokensLock);
+	return gTokens.count(port) != 0;
+}
 
 @implementation RgfxSharedEvent {
 	// The value as this process knows it: the create's initial value, raised by the CPU's sets
@@ -160,8 +272,12 @@ bool rgfxSendRightOnly(mach_port_t port)
 	RgfxSharedEvent *ev = [[RgfxSharedEvent alloc] initWithObjId:created.obj_id
 	                                                     device:device
 	                                                 serializer:serializer];
-	if (ev == nil)
+	if (ev == nil) {
+		// No event to hold the token its import took for it (RgfxTakeEventByToken).
+		if (IOSurfaceRef token = rgfxTakeToken(port))
+			CFRelease(token);
 		return nil;
+	}
 	ev->_traceId = RgfxNextTraceObjectId();
 	ev->_signaledValue = value;
 	ev->_pending = [NSMutableArray array];
@@ -182,17 +298,26 @@ bool rgfxSendRightOnly(mach_port_t port)
 
 - (void)dealloc
 {
+	IOSurfaceRef token = nullptr;
 	{
 		std::lock_guard<std::mutex> hold(_portLock);
 		if (_eventPort != MACH_PORT_NULL) {
-			if (_original == nil)
+			if (_original == nil) {
 				rgfxForgetPort(_eventPort, self);
+				token = rgfxTakeToken(_eventPort);
+			}
 			// Its send reference: an export's last, where no handle or other event holds the
-			// port, ends the port, and the kext lets go of the name.
+			// port, ends the port, and the kext lets go of the name (a connection's port) or
+			// finds no port of the token left as the token goes, below.
 			if (_holdsPortRef)
 				mach_port_deallocate(mach_task_self(), _eventPort);
 		}
 	}
+	// The token the event held (RgfxShareEventByToken, RgfxTakeEventByToken), after its port: the
+	// process's last client of it going tells the kext, which lets the name go where nothing but
+	// the kext holds the token then.
+	if (token != nullptr)
+		CFRelease(token);
 	// An alias names its original's host event, which goes with the original.
 	if (_original != nil)
 		return;
@@ -338,7 +463,7 @@ bool rgfxSendRightOnly(mach_port_t port)
 		                    }];
 		return;
 	}
-	dispatch_queue_t queue = listener.dispatchQueue;
+	dispatch_queue_t queue = rgfxListenerQueue(listener);
 	if (queue == nil)
 		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
 	MTLSharedEventNotificationBlock copied = [block copy];

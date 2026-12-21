@@ -156,6 +156,8 @@ static const Selector kSelectors[] = {
 	{"kRgfxAccelMethodSurfaceWrites", kRgfxAccelMethodSurfaceWrites, false},
 	{"kRgfxAccelMethodSharedTextureExport", kRgfxAccelMethodSharedTextureExport, false},
 	{"kRgfxAccelMethodSharedTextureImport", kRgfxAccelMethodSharedTextureImport, false},
+	{"kRgfxAccelMethodSharedEventTokenExport", kRgfxAccelMethodSharedEventTokenExport, false},
+	{"kRgfxAccelMethodSharedEventTokenImport", kRgfxAccelMethodSharedEventTokenImport, false},
 	{"kRgfxSharedEventMethodExport", kRgfxSharedEventMethodExport, true},
 	{"kRgfxSharedEventMethodImport", kRgfxSharedEventMethodImport, true},
 };
@@ -330,6 +332,7 @@ static void features()
 		kRgfxKextFeatureGpuTime,
 		kRgfxKextFeatureQueueCount,
 		kRgfxKextFeatureTextureCreator,
+		kRgfxKextFeatureSharedEventTokens,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
@@ -368,6 +371,36 @@ static void features()
 	// A shared texture's export and import at the next two the sandbox allows.
 	CHECK(kRgfxAccelMethodSharedTextureExport == 23);
 	CHECK(kRgfxAccelMethodSharedTextureImport == 24);
+	// A shared event's token export and import at the next two the sandbox allows: 25 to 27 are
+	// not.
+	CHECK(kRgfxAccelMethodSharedEventTokenExport == 28);
+	CHECK(kRgfxAccelMethodSharedEventTokenImport == 29);
+	CHECK(!sandboxAllows(25) && !sandboxAllows(26) && !sandboxAllows(27));
+}
+
+// A token-named shared event's calls, as the bundle makes them (RgfxMetalDevice.mm, its counts
+// kRgfxEventTokenIns and the two outs) and the kext's context methods take them
+// (rgfxEventTokenCall): four in, the last an IOSurfaceID of 32 bits; one out for the export, two
+// for the import; any other shape, or another selector, refused.
+static void eventTokenCalls()
+{
+	CHECK(kRgfxEventTokenIns == 4);
+	CHECK(kRgfxEventTokenExportOuts == 1);
+	CHECK(kRgfxEventTokenImportOuts == 2);
+	const unsigned long long ok[4] = {3, 3ull << 32 | 20, 3ull << 32 | 21, 0xffffffffull};
+	const unsigned long long wide[4] = {3, 3ull << 32 | 20, 3ull << 32 | 21, 0x100000000ull};
+	const unsigned ex = kRgfxAccelMethodSharedEventTokenExport;
+	const unsigned im = kRgfxAccelMethodSharedEventTokenImport;
+	CHECK(rgfxEventTokenCall(ex, kRgfxEventTokenIns, kRgfxEventTokenExportOuts, ok));
+	CHECK(rgfxEventTokenCall(im, kRgfxEventTokenIns, kRgfxEventTokenImportOuts, ok));
+	CHECK(!rgfxEventTokenCall(ex, kRgfxEventTokenIns, kRgfxEventTokenImportOuts, ok));
+	CHECK(!rgfxEventTokenCall(im, kRgfxEventTokenIns, kRgfxEventTokenExportOuts, ok));
+	CHECK(!rgfxEventTokenCall(ex, 3, kRgfxEventTokenExportOuts, ok));
+	CHECK(!rgfxEventTokenCall(im, 5, kRgfxEventTokenImportOuts, ok));
+	CHECK(!rgfxEventTokenCall(ex, kRgfxEventTokenIns, kRgfxEventTokenExportOuts, wide));
+	CHECK(!rgfxEventTokenCall(im, kRgfxEventTokenIns, kRgfxEventTokenImportOuts, wide));
+	CHECK(!rgfxEventTokenCall(kRgfxAccelMethodSharedTextureExport, 4, 1, ok));
+	CHECK(!rgfxEventTokenCall(kRgfxSharedEventMethodImport, 4, 2, ok));
 }
 
 int main()
@@ -379,6 +412,7 @@ int main()
 	protocol();
 	bundleCalls();
 	features();
+	eventTokenCalls();
 	if (g_failed) {
 		std::fprintf(stderr, "user_client_words_test: %d of %d checks failed\n", g_failed,
 		             g_checks);

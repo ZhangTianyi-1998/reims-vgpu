@@ -22,6 +22,10 @@
 //                either seen by the other at once, a listener of one fired by a set of the other
 //                and by a GPU signal of the other, and a GPU wait on one released by a set of the
 //                other
+//   values.count values' last wait counted: thirty rounds of a GPU wait on one released by a
+//                set of the other, each command buffer's status read at once as the other
+//                reaches the signal after the wait, then one read after waitUntilCompleted; the
+//                count of each status, the timeouts, and that last status (last in the list)
 //   machport.*   newSharedEventWithMachPort: of a port that is no shared event's: .null
 //                (MACH_PORT_NULL), .dead (MACH_PORT_DEAD), .recv (a send right of a receive right
 //                the probe made), .task (mach_task_self()); the class answered, or nil
@@ -36,6 +40,20 @@
 //                xpc.event, the shared event itself sent (what class arrives, and its value);
 //                fake.xpc, a handle made over the fake's port (fake, above) sent: the port and
 //                label the far side's handle answers
+//   xpc.service  a handle sent through NSXPC to an XPC service, another process that launchd
+//                starts, as an app hands a helper a shared event (GitHub issue 306): the event
+//                the service makes from it, its value, the service's set as this process reads it,
+//                or how the sender ended. It needs the app bundle oracle_events_app.sh builds,
+//                whose Contents/XPCServices holds the service (this file built with
+//                OE_XPC_SERVICE); run bare, the connection answers an error
+//   connection.move  the control of the cases that send an event's port: an IOKit connection's
+//                send right (an IOSurfaceRoot user client's) sent in a Mach message, as the
+//                guest's shared events' ports were connections of its kext's before they were
+//                tokens' (design.md, "Shared events across processes"): the kernel makes a
+//                connection's send right immovable, so the sender is ended with EXC_GUARD
+//                (GUARD_TYPE_MACH_PORT, kGUARD_EXC_IMMOVABLE) at the send, on every device; the
+//                message goes to a port the probe receives, which the kernel checks as it checks
+//                one to another process's
 //   spawn        two processes: the probe spawns a peer of itself, which takes the event's port
 //                over a Mach message and makes an event from it (newSharedEventWithMachPort:).
 //                Each step's line: the value the peer reads; a CPU set in the peer as this
@@ -384,6 +402,67 @@ static void case_values(id<MTLDevice> d)
 	       (int)ok, oracle_now_ms() - t0, (long)waits.status);
 }
 
+// --- values.count ------------------------------------------------------------------------
+
+// The values case's last wait, counted: a command buffer that waits for a=v and signals a=v+1,
+// committed; 50 ms later b, the event made of a's port, set to v; b waited for v+1 (2 s), and the
+// command buffer's status read at once, as values reads it. Thirty rounds, each at fresh values
+// above values' own, on one event pair of its own; then one round whose status is read after
+// waitUntilCompleted, which runs only where b reached v+1 (a wait that never releases would hold
+// it). One line: the count of each status (2 committed, 3 scheduled, 4 completed, 5 error, any
+// other), the timeouts, and the after-completion round's status.
+static void case_values_count(id<MTLDevice> d)
+{
+	id<MTLSharedEvent> a = [d newSharedEvent];
+	a.signaledValue = 1;
+	id<MTLSharedEvent> b = from_port(d, event_port(a));
+	if (!b) {
+		printf("values.count b=%s: no event of the port\n", cls(b));
+		return;
+	}
+	id<MTLCommandQueue> q = [d newCommandQueue];
+	enum { kRounds = 30 };
+	int counts[5] = {0, 0, 0, 0, 0}; // status 2, 3, 4, 5, any other
+	int timeouts = 0;
+	uint64_t v = 10;
+	for (int i = 0; i < kRounds; i++, v += 2) {
+		@autoreleasepool {
+			id<MTLCommandBuffer> waits = [q commandBuffer];
+			[waits encodeWaitForEvent:a value:v];
+			[waits encodeSignalEvent:a value:v + 1];
+			[waits commit];
+			usleep(50000);
+			b.signaledValue = v;
+			BOOL ok = [b waitUntilSignaledValue:v + 1 timeoutMS:2000];
+			const long s = (long)waits.status;
+			if (!ok)
+				timeouts++;
+			counts[s >= 2 && s <= 5 ? s - 2 : 4]++;
+			if (!ok)
+				[waits waitUntilCompleted];
+		}
+	}
+	long after = -1;
+	BOOL reached = NO;
+	@autoreleasepool {
+		id<MTLCommandBuffer> waits = [q commandBuffer];
+		[waits encodeWaitForEvent:a value:v];
+		[waits encodeSignalEvent:a value:v + 1];
+		[waits commit];
+		usleep(50000);
+		b.signaledValue = v;
+		reached = [b waitUntilSignaledValue:v + 1 timeoutMS:2000];
+		if (reached) {
+			[waits waitUntilCompleted];
+			after = (long)waits.status;
+		}
+	}
+	printf("values.count %d rounds, status read at once after b reached v+1: 2=%d 3=%d 4=%d 5=%d "
+	       "other=%d, timeouts %d; after waitUntilCompleted: status %ld (reached %d)\n",
+	       (int)kRounds, counts[0], counts[1], counts[2], counts[3], counts[4], timeouts, after,
+	       (int)reached);
+}
+
 // --- machport.* and handle.nil -----------------------------------------------------------
 
 static void case_machport(id<MTLDevice> d, const char *which)
@@ -584,6 +663,95 @@ static void case_xpc(id<MTLDevice> d, BOOL sendEvent, BOOL fake)
 	}
 	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
 		printf("xpc no reply in 5 s\n");
+	[c invalidate];
+}
+
+// --- xpc.service: a handle sent to another process over NSXPC -----------------------------
+
+// The XPC service oracle_events_app.sh embeds in the app bundle, this file built with
+// OE_XPC_SERVICE.
+static NSString *const kOEServiceName = @"ai.aneesiqbal.oracle-events-peer";
+
+@protocol OEServicePeer
+// Makes an event from `handle` on the device whose name holds `device` (any device for an empty
+// name), answers its value and sets it one higher; `line` says what the service saw.
+- (void)takeHandle:(MTLSharedEventHandle *)handle
+            device:(NSString *)device
+             reply:(void (^)(NSString *line, uint64_t value))reply;
+@end
+
+@interface OEServiceImpl : NSObject <OEServicePeer, NSXPCListenerDelegate>
+// The events made from handles, kept while the service runs.
+@property(nonatomic, strong) NSMutableArray *kept;
+@end
+
+@implementation OEServiceImpl
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)c
+{
+	c.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(OEServicePeer)];
+	c.exportedObject = self;
+	[c resume];
+	return YES;
+}
+- (void)takeHandle:(MTLSharedEventHandle *)handle
+            device:(NSString *)device
+             reply:(void (^)(NSString *, uint64_t))reply
+{
+	id<MTLDevice> d = nil;
+	for (id<MTLDevice> x in MTLCopyAllDevices()) {
+		if (device.length == 0 ||
+		    [x.name rangeOfString:device options:NSCaseInsensitiveSearch].location != NSNotFound) {
+			d = x;
+			break;
+		}
+	}
+	id<MTLSharedEvent> e = d ? [d newSharedEventWithHandle:handle] : nil;
+	const uint64_t before = e ? e.signaledValue : 0;
+	if (e) {
+		e.signaledValue = before + 1;
+		if (_kept == nil)
+			_kept = [NSMutableArray array];
+		[_kept addObject:e];
+	}
+	NSString *line = [NSString
+	    stringWithFormat:@"xpc.service far side: pid %d device=%s handle=%s port %s event=%s "
+	                     @"value=%llu set %llu",
+	                     getpid(), d ? d.name.UTF8String : "nil", cls(handle),
+	                     port_type(event_port(handle)), cls(e), before,
+	                     e ? e.signaledValue : 0ull];
+	reply(line, e ? e.signaledValue : 0);
+}
+@end
+
+static void case_xpc_service(id<MTLDevice> d)
+{
+	id<MTLSharedEvent> se = [d newSharedEvent];
+	se.signaledValue = 7;
+	printf("xpc.service pid %d event=%s eventPort %s\n", getpid(), cls(se),
+	       port_type(event_port(se)));
+	NSXPCConnection *c = [[NSXPCConnection alloc] initWithServiceName:kOEServiceName];
+	c.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(OEServicePeer)];
+	[c resume];
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	id<OEServicePeer> peer = [c remoteObjectProxyWithErrorHandler:^(NSError *e) {
+		printf("xpc.service error %s\n", err_text(e));
+		dispatch_semaphore_signal(done);
+	}];
+	MTLSharedEventHandle *h = [se newSharedEventHandle];
+	// Flushed before the send: a sender the kernel ends at the send prints nothing after it.
+	printf("xpc.service handle=%s port %s: sending it\n", cls(h), port_type(event_port(h)));
+	fflush(stdout);
+	[peer takeHandle:h
+	          device:@(g_device)
+	           reply:^(NSString *line, uint64_t v) {
+		           printf("%s\n", line.UTF8String);
+		           BOOL reached = v ? [se waitUntilSignaledValue:v timeoutMS:1000] : NO;
+		           printf("xpc.service reply value=%llu: the original reads %llu (reached %d)\n", v,
+		                  se.signaledValue, (int)reached);
+		           dispatch_semaphore_signal(done);
+	           }];
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)))
+		printf("xpc.service no reply in 10 s\n");
 	[c invalidate];
 }
 
@@ -876,6 +1044,27 @@ static void case_connect(void)
 	connect_calls("recv", oe_receive_right(), conn);
 }
 
+static void case_connection_move(void)
+{
+	io_service_t root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOSurfaceRoot"));
+	io_connect_t conn = MACH_PORT_NULL;
+	kern_return_t kr = root ? IOServiceOpen(root, mach_task_self(), 0, &conn) : KERN_FAILURE;
+	if (root)
+		IOObjectRelease(root);
+	printf("connection.move pid %d IOSurfaceRoot open kr 0x%x port %s refs %d\n", getpid(), kr,
+	       port_type(kr == KERN_SUCCESS ? conn : MACH_PORT_NULL),
+	       kr == KERN_SUCCESS ? send_refs(conn) : -1);
+	if (kr != KERN_SUCCESS)
+		return;
+	mach_port_t rx = oe_receive_right();
+	// Flushed before the send: a sender the kernel ends at the send prints nothing after it.
+	printf("connection.move: sending it\n");
+	fflush(stdout);
+	kr = oe_send(rx, OE_HELLO, 0, 0, conn, MACH_MSG_TYPE_COPY_SEND);
+	printf("connection.move sent: kr 0x%x\n", kr);
+	IOServiceClose(conn);
+}
+
 static void case_spawn(id<MTLDevice> d)
 {
 	mach_port_t rx = oe_receive_right();
@@ -953,7 +1142,8 @@ static const char *const kCases[] = {"intro",        "fake",         "refs",    
                                      "machport.null", "machport.dead", "machport.recv", "machport.task",
                                      "handle.nil",   "label",        "coding",        "xpc",
                                      "xpc.event",    "fake.xpc",     "spawn",         "kill",
-                                     "connect"};
+                                     "connect",      "xpc.service",  "connection.move",
+                                     "values.count"};
 
 static int run_case(id<MTLDevice> d, const char *c)
 {
@@ -965,6 +1155,8 @@ static int run_case(id<MTLDevice> d, const char *c)
 		case_refs(d);
 	else if (!strcmp(c, "values"))
 		case_values(d);
+	else if (!strcmp(c, "values.count"))
+		case_values_count(d);
 	else if (!strncmp(c, "machport.", 9))
 		case_machport(d, c + 9);
 	else if (!strcmp(c, "handle.nil"))
@@ -985,6 +1177,10 @@ static int run_case(id<MTLDevice> d, const char *c)
 		case_kill(d);
 	else if (!strcmp(c, "connect"))
 		case_connect();
+	else if (!strcmp(c, "xpc.service"))
+		case_xpc_service(d);
+	else if (!strcmp(c, "connection.move"))
+		case_connection_move();
 	else {
 		printf("%s unknown case\n", c);
 		return 2;
@@ -1011,6 +1207,18 @@ static void spawn_case(const char *c)
 	fflush(stdout);
 }
 
+#ifdef OE_XPC_SERVICE
+// The XPC service of the xpc.service case: launchd starts it, in the app bundle's
+// Contents/XPCServices, at the probe's first message.
+int main(void)
+{
+	OEServiceImpl *impl = [[OEServiceImpl alloc] init];
+	NSXPCListener *listener = [NSXPCListener serviceListener];
+	listener.delegate = impl;
+	[listener resume]; // never returns
+	return 0;
+}
+#else
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1055,3 +1263,4 @@ int main(int argc, char **argv)
 			spawn_case(argv[i]);
 	return 0;
 }
+#endif // OE_XPC_SERVICE

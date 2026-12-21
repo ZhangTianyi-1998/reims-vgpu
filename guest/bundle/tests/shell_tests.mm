@@ -1698,6 +1698,290 @@ void test_shared_event_ports_and_handles()
 	CHECK([refused newSharedEventHandle] == nil);
 }
 
+// A shared event's token's port, which the event's handle carries where the kext names events by
+// token (RgfxNewSharedEventToken), crosses a Mach message, as an XPC message carries it, and the
+// side it reaches finds the token by it. A connection's send right, which the kernel makes
+// immovable, ends its sender with EXC_GUARD (kGUARD_EXC_IMMOVABLE) at the same send: measured on a
+// macOS 26.7.2 guest with the kext's connections (oracle_events' spawn and xpc.service, and its
+// xpc in one process, whose message goes to a port its own task receives, as this one does).
+void test_shared_event_token_port_crosses_a_mach_message()
+{
+	IOSurfaceRef token = RgfxNewSharedEventToken();
+	CHECK(token != nullptr);
+	if (token == nullptr)
+		return;
+	const IOSurfaceID tokenId = IOSurfaceGetID(token);
+	mach_port_t port = IOSurfaceCreateMachPort(token);
+	CHECK(MACH_PORT_VALID(port));
+	// The port holds the token, as the event's does once the device made it.
+	CFRelease(token);
+	CHECK(sendRefs(port) == 1);
+	mach_port_t rx = MACH_PORT_NULL;
+	CHECK(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &rx) == KERN_SUCCESS);
+	struct Message {
+		mach_msg_header_t header;
+		mach_msg_body_t body;
+		mach_msg_port_descriptor_t port;
+	};
+	struct Received {
+		Message m;
+		mach_msg_trailer_t trailer;
+	};
+	Message m = {};
+	m.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_MAKE_SEND, 0, 0, MACH_MSGH_BITS_COMPLEX);
+	m.header.msgh_size = sizeof m;
+	m.header.msgh_remote_port = rx;
+	m.body.msgh_descriptor_count = 1;
+	m.port.name = port;
+	m.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+	m.port.type = MACH_MSG_PORT_DESCRIPTOR;
+	CHECK(mach_msg(&m.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 1000,
+	               MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+	Received r = {};
+	CHECK(mach_msg(&r.m.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof r, rx, 1000,
+	               MACH_PORT_NULL) == MACH_MSG_SUCCESS);
+	// The same task: the same name, with the message's reference.
+	const mach_port_t received = r.m.port.name;
+	CHECK(received == port);
+	CHECK(sendRefs(port) == 2);
+	IOSurfaceRef found = IOSurfaceLookupFromMachPort(received);
+	CHECK(found != nullptr);
+	if (found != nullptr) {
+		CHECK(IOSurfaceGetID(found) == tokenId);
+		CFRelease(found);
+	}
+	mach_port_deallocate(mach_task_self(), received);
+	mach_port_deallocate(mach_task_self(), port);
+	mach_port_mod_refs(mach_task_self(), rx, MACH_PORT_RIGHT_RECEIVE, -1);
+}
+
+// A kext that names events by token, faked at its calls (RgfxEventTokenCalls): what each export
+// and import asked, and what it answers; the serializer's sharer over them, as RgfxMetalDevice's
+// link is (RgfxShareEventByToken, RgfxTakeEventByToken).
+struct FakeTokenKext {
+	struct Call {
+		uint64_t event;
+		uint64_t listen;
+		uint32_t surfaceId;
+	};
+	std::vector<Call> exported;
+	std::vector<Call> imported;
+	uint64_t listen = 77;
+	uint64_t value = 0;
+	uint64_t status = RGFX_STATUS_OK;
+	kern_return_t kr = KERN_SUCCESS;
+	int listenAsks = 0;
+
+	RgfxEventTokenCalls calls() { return {this, &exportToken, &importToken, &listenQueue}; }
+	static kern_return_t exportToken(void *context, uint64_t event, uint64_t listen,
+	                                 uint32_t surfaceId, uint64_t *status)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		self->exported.push_back({event, listen, surfaceId});
+		*status = self->status;
+		return self->kr;
+	}
+	static kern_return_t importToken(void *context, uint64_t event, uint64_t listen,
+	                                 uint32_t surfaceId, uint64_t *status, uint64_t *value)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		self->imported.push_back({event, listen, surfaceId});
+		*status = self->status;
+		*value = self->value;
+		return self->kr;
+	}
+	static uint64_t listenQueue(void *context)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		self->listenAsks++;
+		return self->listen;
+	}
+	static uint32_t share(void *context, RgfxObjId event)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		const RgfxEventTokenCalls c = self->calls();
+		return RgfxShareEventByToken(&c, event, self->listen);
+	}
+	static bool take(void *context, uint32_t port, RgfxObjId event, uint64_t *value)
+	{
+		auto *self = static_cast<FakeTokenKext *>(context);
+		const RgfxEventTokenCalls c = self->calls();
+		return RgfxTakeEventByToken(&c, port, event, value);
+	}
+};
+
+// The IOSurfaceID of the token behind `port`, 0 where the port is no IOSurface's.
+uint32_t tokenIdOfPort(mach_port_t port)
+{
+	IOSurfaceRef found = IOSurfaceLookupFromMachPort(port);
+	if (found == nullptr)
+		return 0;
+	const uint32_t id = IOSurfaceGetID(found);
+	CFRelease(found);
+	return id;
+}
+
+// Where the kext names events by token, each event holds its token until it goes: the export
+// names the event by a token of its own, whose port is the event's, and the token stays the
+// process's while the event lives, its handles' going aside; an event made of another process's
+// token's port holds the token found by it in the same way. The event's going lets go of its port
+// reference and of the token, so the kext, told as the token's last client goes, finds no port of
+// it left where nothing else holds one, and lets the name go then (a connection's port, the old
+// form, posted its unname at its last send right). The order, the port before the token, is
+// dealloc's; this process cannot see the kernel's references between the two.
+void test_shared_event_tokens_held_by_events()
+{
+	Fixture fx;
+	FakeTokenKext kext;
+	fx.ser.setEventSharer(&FakeTokenKext::share, &FakeTokenKext::take, &kext);
+	mach_port_t port = MACH_PORT_NULL;
+	RgfxObjId exported = 0;
+	@autoreleasepool {
+		RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventWithInitialValue:3
+		                                                           device:nil
+		                                                       serializer:&fx.ser];
+		CHECK(ev != nil);
+		expectMessage<RgfxSharedEventCreate>(fx.ring, RGFX_CMD_SHARED_EVENT_CREATE);
+		exported = ev.rgfxObjId;
+		port = [ev eventPort];
+		CHECK(MACH_PORT_VALID(port));
+		CHECK([ev eventPort] == port);
+		const uint32_t tokenId = tokenIdOfPort(port);
+		CHECK(tokenId != 0);
+		CHECK(kext.exported.size() == 1 && kext.exported[0].event == exported &&
+		      kext.exported[0].listen == 77 && kext.exported[0].surfaceId == tokenId);
+		CHECK(RgfxHoldsSharedEventToken(port));
+		CHECK(sendRefs(port) == 1);
+		// A handle takes a port reference of its own and goes; the token stays the event's.
+		@autoreleasepool {
+			MTLSharedEventHandle *handle = [ev newSharedEventHandle];
+			CHECK(handle != nil && [handle eventPort] == port);
+			CHECK(sendRefs(port) == 2);
+			handle = nil;
+		}
+		CHECK(sendRefs(port) == 1 && RgfxHoldsSharedEventToken(port));
+		ev = nil;
+	}
+	// Its going: its port and its token both let go of, and its host event.
+	CHECK(sendRefs(port) == -1);
+	CHECK(!RgfxHoldsSharedEventToken(port));
+	auto gone = expectMessage<RgfxObjectDestroy>(fx.ring, RGFX_CMD_OBJECT_DESTROY);
+	CHECK(gone.obj_id == exported);
+
+	// Another process's token's port: the event made of it holds the token found by it.
+	IOSurfaceRef theirs = RgfxNewSharedEventToken();
+	CHECK(theirs != nullptr);
+	if (theirs == nullptr)
+		return;
+	const uint32_t theirId = IOSurfaceGetID(theirs);
+	const mach_port_t theirPort = IOSurfaceCreateMachPort(theirs);
+	CFRelease(theirs);
+	CHECK(sendRefs(theirPort) == 1);
+	kext.value = 12;
+	RgfxObjId imported = 0;
+	@autoreleasepool {
+		RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventFromPort:theirPort
+		                                                    label:@"theirs"
+		                                                   device:nil
+		                                               serializer:&fx.ser];
+		CHECK(ev != nil && !ev.rgfxIsAlias);
+		imported = ev.rgfxObjId;
+		CHECK(ev.signaledValue == 12);
+		CHECK(kext.imported.size() == 1 && kext.imported[0].event == imported &&
+		      kext.imported[0].listen == 77 && kext.imported[0].surfaceId == theirId);
+		CHECK(kext.listenAsks == 1);
+		CHECK(RgfxHoldsSharedEventToken(theirPort));
+		CHECK(sendRefs(theirPort) == 2);
+		// Made again of the port it was made of: its alias, which takes nothing more.
+		RgfxSharedEvent *again = [RgfxSharedEvent sharedEventFromPort:theirPort
+		                                                       label:nil
+		                                                      device:nil
+		                                                  serializer:&fx.ser];
+		CHECK(again.rgfxIsAlias && again.rgfxObjId == imported);
+		CHECK(kext.imported.size() == 1);
+		again = nil;
+		CHECK(RgfxHoldsSharedEventToken(theirPort));
+		ev = nil;
+	}
+	CHECK(!RgfxHoldsSharedEventToken(theirPort));
+	CHECK(sendRefs(theirPort) == 1);
+	gone = expectMessage<RgfxObjectDestroy>(fx.ring, RGFX_CMD_OBJECT_DESTROY);
+	CHECK(gone.obj_id == imported);
+	mach_port_deallocate(mach_task_self(), theirPort);
+}
+
+// The token calls' refusals and the ports that are no token's: with no token form (no calls, as
+// RgfxMetalDevice's link gives where the kext sets no SharedEventTokens) a token's port is taken by
+// nothing and nothing is asked; a port that is no IOSurface's (a semaphore's, this task's own
+// port, as oracle_events machport.task hands Metal) finds no token, asks no listen queue, so none
+// is made, and imports nothing; an import with no listen queue, or one the kext or the device
+// refused, makes nothing and holds nothing; an export the kext refused, or failed, gives no port,
+// so the event has none and no handle, and holds nothing.
+void test_shared_event_token_refusals()
+{
+	FakeTokenKext kext;
+	const RgfxEventTokenCalls calls = kext.calls();
+	IOSurfaceRef token = RgfxNewSharedEventToken();
+	CHECK(token != nullptr);
+	if (token == nullptr)
+		return;
+	const mach_port_t port = IOSurfaceCreateMachPort(token);
+	CFRelease(token);
+	uint64_t value = 99;
+
+	// No token form: nothing asked.
+	CHECK(!RgfxTakeEventByToken(nullptr, port, 5, &value));
+	CHECK(kext.imported.empty() && kext.listenAsks == 0 && !RgfxHoldsSharedEventToken(port));
+
+	// No IOSurface's port: no token, no listen queue asked, nothing imported.
+	semaphore_t sem = MACH_PORT_NULL;
+	CHECK(semaphore_create(mach_task_self(), &sem, SYNC_POLICY_FIFO, 0) == KERN_SUCCESS);
+	for (mach_port_t other : {(mach_port_t)sem, mach_task_self()}) {
+		CHECK(!RgfxTakeEventByToken(&calls, other, 5, &value));
+		CHECK(!RgfxHoldsSharedEventToken(other));
+	}
+	CHECK(kext.imported.empty() && kext.listenAsks == 0);
+	semaphore_destroy(mach_task_self(), sem);
+
+	// No listen queue: nothing imported, nothing held.
+	kext.listen = 0;
+	CHECK(!RgfxTakeEventByToken(&calls, port, 5, &value));
+	CHECK(kext.listenAsks == 1 && kext.imported.empty() && !RgfxHoldsSharedEventToken(port));
+	kext.listen = 77;
+
+	// The device refused the import, or the call failed: nothing held.
+	kext.status = RGFX_STATUS_REFUSED;
+	CHECK(!RgfxTakeEventByToken(&calls, port, 6, &value));
+	CHECK(kext.imported.size() == 1 && kext.imported[0].event == 6 &&
+	      kext.imported[0].surfaceId == tokenIdOfPort(port));
+	CHECK(!RgfxHoldsSharedEventToken(port));
+	kext.status = RGFX_STATUS_OK;
+	kext.kr = kIOReturnNotPermitted;
+	CHECK(!RgfxTakeEventByToken(&calls, port, 7, &value));
+	CHECK(kext.imported.size() == 2 && !RgfxHoldsSharedEventToken(port));
+	CHECK(value == 99);
+	CHECK(sendRefs(port) == 1);
+	mach_port_deallocate(mach_task_self(), port);
+
+	// An export the kext refused or failed: no port, no handle, nothing held.
+	Fixture fx;
+	fx.ser.setEventSharer(&FakeTokenKext::share, &FakeTokenKext::take, &kext);
+	for (int refused = 0; refused < 2; refused++) {
+		kext.kr = refused ? KERN_SUCCESS : kIOReturnNotPermitted;
+		kext.status = refused ? RGFX_STATUS_REFUSED : RGFX_STATUS_OK;
+		@autoreleasepool {
+			RgfxSharedEvent *ev = [RgfxSharedEvent sharedEventWithInitialValue:0
+			                                                           device:nil
+			                                                       serializer:&fx.ser];
+			CHECK(ev != nil);
+			CHECK([ev eventPort] == MACH_PORT_NULL);
+			CHECK([ev newSharedEventHandle] == nil);
+			CHECK(kext.exported.size() == static_cast<size_t>(refused + 1));
+			ev = nil;
+		}
+	}
+}
+
 
 // The CPU's copies of a texture: one over a buffer writes and reads the region's rows in the
 // buffer's bytes, at the texture's rows; a Private texture's are refused with nothing posted,
@@ -13056,7 +13340,7 @@ void test_reply_reader_reflection()
 // registered at, as Metal's do (measured on the M3 Max). The host posts it on the queue's
 // completion ring, whose reader hands it to the device's, where the event listens. A lower
 // value leaves the value; a block registered at a value reached fires at once, on its queue.
-void test_reply_reader_event()
+void test_reply_reader_event(Class listenerClass)
 {
 	// The readers are declared before the inner pool so they outlive the autoreleased
 	// event, whose dealloc deregisters its listener from the device's reader (as the
@@ -13082,7 +13366,11 @@ void test_reply_reader_event()
 	dispatch_queue_t lq = dispatch_queue_create("rgfx.test.listener", DISPATCH_QUEUE_SERIAL);
 	static char onListener;
 	dispatch_queue_set_specific(lq, &onListener, &onListener, nullptr);
-	MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:lq];
+	// IOSurface clients register their own listener on the event returned by Metal.
+	if (listenerClass != [MTLSharedEventListener class])
+		CHECK([(id<RgfxMetalSharedEventInternals>)ev IOSurfaceSharedEvent] == ev);
+	id listener = [[listenerClass alloc] initWithDispatchQueue:lq];
+	CHECK(listener != nil);
 	dispatch_semaphore_t fired = dispatch_semaphore_create(0);
 	__block uint64_t notified = 0;
 	__block bool onItsQueue = false;
@@ -13136,19 +13424,39 @@ void test_reply_reader_event()
 	CHECK(notified == 10);
 	CHECK(onItsQueue);
 
-	// A CPU set reaches a listener too.
-	[ev notifyListener:listener
-	           atValue:60
-	             block:^(id<MTLSharedEvent> e, uint64_t v) {
-		             (void)e;
-		             notified = v;
-		             dispatch_semaphore_signal(fired);
-	             }];
+	dispatch_sync(lq, ^{
+	});
+
+	// A CPU set reaches the listener after the caller lets go of both it and its
+	// queue (measured on an M4 Pro with both kinds of listener). Use a fresh queue
+	// so the previous asynchronous deliveries cannot be what keeps it alive.
+	onItsQueue = false;
+	static char onPending;
+	__weak dispatch_queue_t pending = nil;
+	@autoreleasepool {
+		dispatch_queue_t fresh = dispatch_queue_create("rgfx.test.pending", DISPATCH_QUEUE_SERIAL);
+		dispatch_queue_set_specific(fresh, &onPending, &onPending, nullptr);
+		pending = fresh;
+		id other = [[listenerClass alloc] initWithDispatchQueue:fresh];
+		CHECK(other != nil);
+		[ev notifyListener:other
+		           atValue:60
+		             block:^(id<MTLSharedEvent> e, uint64_t v) {
+			             (void)e;
+			             notified = v;
+			             onItsQueue = dispatch_get_specific(&onPending) == &onPending;
+			             dispatch_semaphore_signal(fired);
+		             }];
+	}
+	// Take a reference for the drain only after the caller has dropped its own.
+	dispatch_queue_t drain = pending;
+	CHECK(drain != nil);
 	ev.signaledValue = 61;
 	CHECK(dispatch_semaphore_wait(fired, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
 	CHECK(notified == 60);
+	CHECK(onItsQueue);
 	(void)expectMessage<RgfxSharedEventSetValue>(fx.ring, RGFX_CMD_SHARED_EVENT_SET_VALUE);
-	dispatch_sync(lq, ^{
+	dispatch_sync(drain, ^{
 	});
 	} // @autoreleasepool: ev drains here, while the readers still live
 }
@@ -21127,17 +21435,23 @@ void test_iosurface_planes()
 			                                           device:nil
 			                                       serializer:&fx.ser];
 		};
+		// The next texture takes the matrix now on the surface, even over the same copy.
+		IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("YCbCrMatrix#5"));
 		RgfxIOSurfaceTexture *tile = inside(MTLPixelFormatR16Unorm, 32, 16, 32, 32, 0);
 		CHECK(tile != nil && src.acquired == 1 && blocks.allocated.empty());
 		auto third = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		CHECK(third.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_ITU_R_601_4);
+		CHECK(third.facts.surface_pixel_format == kX420);
 		CHECK(third.texture.buffer_obj_id == buffer.obj_id &&
 		      third.texture.offset == 16 * kPitch + 32 * 2 && third.texture.bytes_per_row == kPitch &&
 		      third.texture.plane == 0);
 		CHECK([(id<RgfxMetalTextureInternals>)tile gpuAddress] ==
 		      [(id<RgfxMetalTextureInternals>)luma gpuAddress] + 16 * kPitch + 32 * 2);
+		IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("YCbCrMatrix#50"));
 		RgfxIOSurfaceTexture *tileChroma = inside(MTLPixelFormatRG16Unorm, 16, 8, 16, 16, 1);
 		CHECK(tileChroma != nil);
 		auto fourth = expectMessage<RgfxSurfaceTextureMessage>(fx.ring, RGFX_CMD_TEXTURE_FROM_IOSURFACE);
+		CHECK(fourth.facts.ycbcr_matrix == RGFX_YCBCR_MATRIX_OTHER);
 		CHECK(fourth.texture.buffer_obj_id == buffer.obj_id &&
 		      fourth.texture.offset == kChroma + 8 * kPitch + 16 * 4 &&
 		      fourth.texture.bytes_per_row == kPitch && fourth.texture.plane == 1);
@@ -21935,8 +22249,60 @@ void test_commit_order()
 		CHECK(b3.order &&
 		      b3.named == sorted({{a.rgfxObjId, a2.seqno}, {c.rgfxObjId, c1.seqno}}));
 		CHECK(!commit(apart).order);
+
+		// c names b3, then runs out of room: the buffer has no region and never
+		// reaches the ring. The next one must name b3, but not a2 a second time.
+		id<MTLCommandBuffer> lost = [c commandBuffer];
+		id<MTLBlitCommandEncoder> blit = [lost blitCommandEncoder];
+		TestHandle *buffer = handle(40);
+		for (int i = 0; i < 1000; i++)
+			[blit fillBuffer:buffer range:NSMakeRange(4 * i, 4) value:1];
+		[blit endEncoding];
+		[lost commit];
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(!submit.next(&h, &bytes));
+		CHECK(commit(c).named == Named({{b.rgfxObjId, b3.seqno}}));
+		CHECK(!commit(c).order);
 	}
 	drainRing(control);
+}
+
+// Two waits lost to a failed post. One writer advances, the other gives up its slot.
+// The retry names each slot as it stands now, leaving a successful wait in between alone.
+void test_commit_order_retry()
+{
+	RgfxCommitOrder order;
+	const size_t a = order.join(1), b = order.join(2), c = order.join(3), reader = order.join(4);
+	RgfxCommitNamed named;
+	std::vector<RgfxSurfaceOrderWait> waits;
+	order.posted(b, 3);
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 1 && waits[0].queue_obj_id == 2);
+	waits.clear();
+
+	order.posted(a, 7);
+	order.posted(c, 1);
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 2);
+	named.unposted(waits);
+	waits.clear();
+
+	order.posted(a, 8);
+	order.leave(c);
+	CHECK(order.join(5) == c);
+	order.posted(c, 1);
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 2 && waits[0].queue_obj_id == 1 && waits[0].seqno == 8 &&
+	      waits[1].queue_obj_id == 5 && waits[1].seqno == 1);
+	named.unposted(waits);
+	waits.clear();
+	order.name(reader, named, waits);
+	CHECK(waits.size() == 2 && waits[0].queue_obj_id == 1 && waits[0].seqno == 8 &&
+	      waits[1].queue_obj_id == 5 && waits[1].seqno == 1);
+	waits.clear();
+	order.name(reader, named, waits);
+	CHECK(waits.empty());
 }
 
 // Two queues posting at once never name each other's buffers both ways: a post reads the other
@@ -24522,6 +24888,183 @@ void test_iosurface_cache_every_alignment()
 	rgfxIOSurfaceKeepFlush(); // nothing kept outlives the test's region
 }
 
+// An encode's source surface asks a device cache, as every surface does (RgfxIOSurface.h), so
+// its view lies over its pages in place. Where the device caches every surface
+// (SURFACE_CACHE_EVERY) the kext refuses a block in place asked none (`uncacheable`), and a view
+// asked none is then a copy in a region block, whose buffer the guest places at an address of its
+// own that the host does not keep (rt-gpu-address-unpinned-region). The textures the video
+// driver makes over a '420v' source's planes (NV12) and an 'x420' one's (P010), made as it makes
+// them (rgfxVideoSourceTextures), lie over the surface's pages, its one block asked cached, with
+// no copy. A source whose plane 0 misses the 16 bytes a view's copies address (kShapeCopyAlign)
+// is asked nothing in place and stays a copy, counted for alignment.
+void test_video_encode_sources_ask_a_device_cache()
+{
+	Fixture fx;
+	int calls = 0;
+	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	BlockLog blocks;
+	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
+	struct Source {
+		uint64_t next = RGFX_ALLOCATIONS_OFFSET + 0x40000;
+		uint64_t copyOffset = RGFX_ALLOCATIONS_OFFSET + 0x80000;
+		int asked = 0, uncached = 0, copies = 0;
+		// As the kext answers where the device caches every surface: a block in place asked no
+		// device cache is refused (`uncacheable`), any other given, cached.
+		static RgfxRegion::PagesAnswer pages(void *c, const void *, uint64_t, uint64_t size,
+		                                     uint32_t, bool cacheable,
+		                                     const RgfxSurfacePagesLayout *, uint64_t *offset,
+		                                     uint64_t *serial, bool *fresh, bool *cached)
+		{
+			Source *src = static_cast<Source *>(c);
+			src->asked++;
+			if (!cacheable) {
+				src->uncached++;
+				return RgfxRegion::kPagesUnsupported;
+			}
+			*offset = src->next;
+			src->next += size;
+			*serial = 5;
+			*fresh = true;
+			*cached = true;
+			return RgfxRegion::kPagesGiven;
+		}
+		static bool acquire(void *c, const void *, uint64_t, uint64_t, uint64_t *offset,
+		                    uint64_t *serial, bool *fresh)
+		{
+			Source *src = static_cast<Source *>(c);
+			*serial = 10 + ++src->copies;
+			*offset = src->copyOffset;
+			*fresh = true;
+			return true;
+		}
+		static void release(void *, uint64_t) {}
+	} src;
+	region.setSurfaceSource(&Source::acquire, &Source::release, &src);
+	region.setSurfacePagesSource(&Source::pages, 256, &src);
+	rgfxIOSurfaceSetCacheEvery(true);
+	rgfxIOSurfaceSetPagesTaken(true);
+	// The source's textures, as the video driver makes them, over this test's region.
+	RgfxRegion *at = &region;
+	RgfxSerializer *ser = &fx.ser;
+	auto texturesOf = [&](IOSurfaceRef s, bool deep, id<MTLTexture> __strong *luma,
+	                      id<MTLTexture> __strong *chroma) {
+		return rgfxVideoSourceTextures(
+		    s, deep,
+		    ^id<MTLTexture>(MTLTextureDescriptor *desc, NSUInteger plane) {
+			    return [RgfxIOSurfaceTexture textureWithDescriptor:desc
+			                                             iosurface:s
+			                                                 plane:plane
+			                                                region:at
+			                                                device:nil
+			                                            serializer:ser];
+		    },
+		    luma, chroma);
+	};
+	// The messages on the ring, by type, read off it.
+	auto posted = [&] {
+		std::map<uint32_t, int> n;
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		while (fx.ring.next(&h, &bytes))
+			n[h.type]++;
+		return n;
+	};
+	auto pixelBuffer = [](OSType format) {
+		CVPixelBufferRef pb = nullptr;
+		NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+		CHECK(CVPixelBufferCreate(nullptr, 64, 64, format, (__bridge CFDictionaryRef)attrs, &pb) ==
+		          kCVReturnSuccess &&
+		      pb != nullptr && CVPixelBufferGetIOSurface(pb) != nullptr);
+		return pb;
+	};
+
+	// A '420v' source of NV12 and an 'x420' one of P010: each surface asked once in place,
+	// cached, no ask refused and no copy, the planes' textures over its one buffer in place.
+	struct Kind {
+		OSType format;
+		bool deep;
+		MTLPixelFormat luma, chroma;
+	};
+	for (const Kind &k : {Kind{'420v', false, MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm},
+	                      Kind{'x420', true, MTLPixelFormatR16Unorm, MTLPixelFormatRG16Unorm}}) {
+		CVPixelBufferRef pb = pixelBuffer(k.format);
+		IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
+		CHECK(rgfxVideoSourceTaken(s, k.deep) && !rgfxVideoSourceTaken(s, !k.deep));
+		const int asked = src.asked, copies = src.copies;
+		const uint64_t uncachedBefore = rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedUncached);
+		@autoreleasepool {
+			id<MTLTexture> luma = nil, chroma = nil;
+			CHECK(texturesOf(s, k.deep, &luma, &chroma) && luma != nil && chroma != nil);
+			CHECK(src.asked == asked + 1 && src.uncached == 0 && src.copies == copies);
+			CHECK(rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedUncached) == uncachedBefore);
+			CHECK(luma.pixelFormat == k.luma && luma.width == 64 && luma.height == 64 &&
+			      luma.usage == MTLTextureUsageShaderRead);
+			CHECK(chroma.pixelFormat == k.chroma && chroma.width == 32 && chroma.height == 32 &&
+			      chroma.usage == MTLTextureUsageShaderRead);
+			std::map<uint32_t, int> n = posted();
+			CHECK(n[RGFX_CMD_BUFFER_OVER_SURFACE_PAGES] == 1 &&
+			      n[RGFX_CMD_BUFFER_OVER_HOST_MEMORY] == 0 &&
+			      n[RGFX_CMD_TEXTURE_FROM_IOSURFACE] == 2);
+		}
+		rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+		drainRing(fx.ring);
+		CVPixelBufferRelease(pb);
+	}
+
+	// An 'x420' source whose plane 0 lies 8 bytes past the surface's base: asked nothing in place,
+	// a copy in a region block, counted for alignment.
+	const uint64_t kRows = 128, kLuma = 8, kChroma = kLuma + kRows * 64;
+	NSDictionary *props = @{
+		(id)kIOSurfaceWidth : @64,
+		(id)kIOSurfaceHeight : @64,
+		(id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('x420')),
+		(id)kIOSurfaceAllocSize : @(kChroma + kRows * 32),
+		(id)kIOSurfacePlaneInfo : @[
+			@{
+				(id)kIOSurfacePlaneWidth : @64,
+				(id)kIOSurfacePlaneHeight : @64,
+				(id)kIOSurfacePlaneBytesPerElement : @2,
+				(id)kIOSurfacePlaneBytesPerRow : @(kRows),
+				(id)kIOSurfacePlaneOffset : @(kLuma),
+				(id)kIOSurfacePlaneSize : @(kRows * 64),
+			},
+			@{
+				(id)kIOSurfacePlaneWidth : @32,
+				(id)kIOSurfacePlaneHeight : @32,
+				(id)kIOSurfacePlaneBytesPerElement : @4,
+				(id)kIOSurfacePlaneBytesPerRow : @(kRows),
+				(id)kIOSurfacePlaneOffset : @(kChroma),
+				(id)kIOSurfacePlaneSize : @(kRows * 32),
+			},
+		],
+	};
+	IOSurfaceRef odd = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	CHECK(odd != nullptr && IOSurfaceGetPlaneCount(odd) == 2);
+	CHECK(static_cast<uint8_t *>(IOSurfaceGetBaseAddressOfPlane(odd, 0)) -
+	          static_cast<uint8_t *>(IOSurfaceGetBaseAddress(odd)) ==
+	      static_cast<ptrdiff_t>(kLuma));
+	const int asked = src.asked, copies = src.copies;
+	const uint64_t alignedBefore = rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedAlignment);
+	@autoreleasepool {
+		id<MTLTexture> luma = nil, chroma = nil;
+		CHECK(texturesOf(odd, true, &luma, &chroma) && luma != nil && chroma != nil);
+		CHECK(src.asked == asked && src.copies == copies + 1);
+		CHECK(rgfxIOSurfaceCopiedViews(kRgfxSurfaceCopiedAlignment) == alignedBefore + 1);
+		std::map<uint32_t, int> n = posted();
+		CHECK(n[RGFX_CMD_BUFFER_OVER_HOST_MEMORY] == 1 &&
+		      n[RGFX_CMD_BUFFER_OVER_SURFACE_PAGES] == 0 &&
+		      n[RGFX_CMD_TEXTURE_FROM_IOSURFACE] == 2);
+	}
+	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+	drainRing(fx.ring);
+	CFRelease(odd);
+	rgfxIOSurfaceSetCacheEvery(false);
+	rgfxIOSurfaceSetPagesTaken(false);
+	rgfxIOSurfaceKeepFlush(); // nothing kept outlives the test's region
+}
+
 // Core Image's blur of a large image, as a guest boot met it (newTextureWithDescriptor:iosurface:
 // plane: answered nil, the region too small for their copies): fifteen one-plane RGhA surfaces of
 // 6094 x 1566 alive at once, a 6016 x 6016 '420f' source as IOSurfaceCreate lays it out and as
@@ -25605,6 +26148,9 @@ int main(int argc, char **argv)
 		test_fence_routing();
 		test_shared_event_routing();
 		test_shared_event_ports_and_handles();
+		test_shared_event_token_port_crosses_a_mach_message();
+		test_shared_event_tokens_held_by_events();
+		test_shared_event_token_refusals();
 		test_texture_routing();
 		test_texture_cpu_copies();
 		test_tiled_texture_over_backing();
@@ -25698,7 +26244,9 @@ int main(int argc, char **argv)
 		test_queue_carries_allocated_offsets();
 		test_reply_reader_completion();
 		test_reply_reader_reflection();
-		test_reply_reader_event();
+		test_reply_reader_event([MTLSharedEventListener class]);
+		if (Class listener = NSClassFromString(@"IOSurfaceSharedEventListener"))
+			test_reply_reader_event(listener);
 		test_command_buffer_event_ops();
 		test_message_reserve();
 		test_parallel_sub_encoders_start_from_defaults();
@@ -25767,6 +26315,7 @@ int main(int argc, char **argv)
 		test_iosurface_held_buffer_names_at_scheduling();
 		test_plain_signals_noted_where_the_host_ran_them();
 		test_commit_order();
+		test_commit_order_retry();
 		test_guest_times_where_the_queue_stamps();
 		test_commit_order_names_no_cycle();
 		test_iosurface_writes_named();
@@ -25775,6 +26324,7 @@ int main(int argc, char **argv)
 		test_iosurface_keep();
 		test_iosurface_in_place_fallback();
 		test_iosurface_cache_every_alignment();
+		test_video_encode_sources_ask_a_device_cache();
 		test_iosurface_in_place_core_image_set();
 		test_iosurface_cached();
 		test_iosurface_nil_is_logged();

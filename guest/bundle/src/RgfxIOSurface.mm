@@ -312,6 +312,10 @@ uint32_t ycbcrMatrix(IOSurfaceRef s)
 		uint32_t code;
 	} kMatrices[] = {
 	    {CFSTR("ITU_R_601_4"), RGFX_YCBCR_MATRIX_ITU_R_601_4},
+	    // CoreVideo's name for H.273 matrix 5 (BT.470BG), whose coefficients match 6
+	    // (BT.601). On an M4 Pro under macOS 27.2.1, Metal read every texel of 500, 503
+	    // and 505 in both ranges as with ITU_R_601_4 (32 x 16, three runs each).
+	    {CFSTR("YCbCrMatrix#5"), RGFX_YCBCR_MATRIX_ITU_R_601_4},
 	    {CFSTR("ITU_R_709_2"), RGFX_YCBCR_MATRIX_ITU_R_709_2},
 	    {CFSTR("ITU_R_2020"), RGFX_YCBCR_MATRIX_ITU_R_2020},
 	    {CFSTR("SMPTE_240M_1995"), RGFX_YCBCR_MATRIX_SMPTE_240M_1995},
@@ -2006,6 +2010,43 @@ RgfxAskUncachedScope::RgfxAskUncachedScope()
 RgfxAskUncachedScope::~RgfxAskUncachedScope()
 {
 	tAskUncached--;
+}
+
+bool rgfxVideoSourceTaken(IOSurfaceRef source, bool deep)
+{
+	const OSType format = IOSurfaceGetPixelFormat(source);
+	const bool taken = deep ? format == 'x420' || format == 'xf20'
+	                        : format == '420v' || format == '420f';
+	return taken && IOSurfaceGetPlaneCount(source) == 2;
+}
+
+bool rgfxVideoSourceTextures(IOSurfaceRef source, bool deep,
+                             id<MTLTexture> (^make)(MTLTextureDescriptor *descriptor,
+                                                    NSUInteger plane),
+                             id<MTLTexture> __strong *luma, id<MTLTexture> __strong *chroma)
+{
+	if (!rgfxVideoSourceTaken(source, deep))
+		return false;
+	id<MTLTexture> made[2];
+	for (size_t plane = 0; plane < 2; plane++) {
+		const MTLPixelFormat format =
+		    deep ? (plane == 0 ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm)
+		         : (plane == 0 ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm);
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+		                                                       width:IOSurfaceGetWidthOfPlane(
+		                                                                 source, plane)
+		                                                      height:IOSurfaceGetHeightOfPlane(
+		                                                                 source, plane)
+		                                                   mipmapped:NO];
+		desc.usage = MTLTextureUsageShaderRead;
+		made[plane] = make(desc, plane);
+		if (made[plane] == nil)
+			return false;
+	}
+	*luma = made[0];
+	*chroma = made[1];
+	return true;
 }
 
 // The view of the texture over an IOSurface that `resource` is, or views through any views (the

@@ -2331,6 +2331,7 @@ mod tests {
             answers: Mutex::default(),
             queued,
             stamps: Default::default(),
+            handed: Default::default(),
         });
         let weak = Arc::downgrade(&hold);
         *presented.texture.lock() = Some(ShownTexture {
@@ -2461,6 +2462,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let log = platform.call_log();
@@ -3197,6 +3199,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let post: Table = Arc::from(vec![[0.0, 0.0, 0.0, 0.0], [0.5, 0.25, 1.0, 0.0]]);
@@ -3410,6 +3413,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let region = PixelRect {
@@ -3752,6 +3756,7 @@ mod tests {
                     answers: Mutex::default(),
                     queued: false,
                     stamps: Default::default(),
+                    handed: Default::default(),
                 }),
             });
             view
@@ -3887,6 +3892,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let mark = log.mark();
@@ -3926,6 +3932,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let refused = || {
@@ -4283,6 +4290,7 @@ mod tests {
                     answers: Mutex::default(),
                     queued: false,
                     stamps: Default::default(),
+                    handed: Default::default(),
                 }),
             });
             let mark = log.mark();
@@ -4371,6 +4379,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let mark = log.mark();
@@ -4420,6 +4429,7 @@ mod tests {
                 answers: Mutex::default(),
                 queued: false,
                 stamps: Default::default(),
+                handed: Default::default(),
             }),
         });
         let mark = log.mark();
@@ -4538,6 +4548,7 @@ mod tests {
                     answers: Mutex::default(),
                     queued: false,
                     stamps: Default::default(),
+                    handed: Default::default(),
                 }),
             });
         };
@@ -4755,6 +4766,7 @@ mod tests {
                         answers: Mutex::default(),
                         queued: false,
                         stamps: Default::default(),
+                        handed: Default::default(),
                     }),
                 }
             });
@@ -4950,6 +4962,7 @@ mod tests {
                             answers: Mutex::default(),
                             queued: false,
                             stamps: Default::default(),
+                            handed: Default::default(),
                         }),
                     });
                     changes += 1;
@@ -5096,6 +5109,7 @@ mod tests {
                     answers: Mutex::default(),
                     queued: false,
                     stamps: Default::default(),
+                    handed: Default::default(),
                 }),
             });
             let target = new_texture(0x1 | 0x4, place as u64);
@@ -5235,6 +5249,7 @@ mod tests {
                     answers: Mutex::default(),
                     queued: false,
                     stamps: Default::default(),
+                    handed: Default::default(),
                 }),
             });
             let target = new_texture(80, 0x1 | 0x4, DRAWABLE);

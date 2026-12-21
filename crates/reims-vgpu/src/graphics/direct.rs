@@ -47,6 +47,23 @@
 //! effect, the host signals it itself, counted (`window-direct-release-forced`), and the window
 //! takes today's path for the rest of the boot: no third buffer is made, and nothing is copied.
 //!
+//! **A surface the display let go of.** The display hands over a texture it no longer shows whose
+//! block's release waits for it ([`DisplayHold`]'s `handed`): at the release of a cached surface's
+//! block, it shows a copy of its own in the texture's place (`Presented::shown_copied`); at a
+//! present that shows something else in place of a texture whose block's release waits
+//! (`Presented::show`), and at a release of the block of a texture it showed before
+//! (`Presented::after_shown`), what it shows changes no further. Each time it asks the window's
+//! render thread for a look, which it makes whether or not the window draws: a hidden window, or
+//! one the compositor gives no frame callbacks, draws nothing. Where the plane still shows that
+//! surface, the look takes it off ([`DirectPlane::detach`]) and waits for its release as for a
+//! replaced one's, with the looks alone: [`APPLY`] refreshes after the detach the route unmaps the
+//! plane where no present of the window's own applied it, which takes the plane's surface off the
+//! screen and leaves the window mapped, showing what it last drew itself until its next draw,
+//! which shows what the display shows; [`FORCE`] refreshes after that the host signals the point,
+//! where the compositor has not. So the release, which waits for the plane's hold, is answered
+//! within APPLY + FORCE refreshes of that look, with no frame drawn. A present whose texture no
+//! release waits for hands nothing over: the frame it asks takes the plane as before.
+//!
 //! **Events.** The compositor's events for the plane wait in the plane's own queue until they are
 //! taken, each feedback it sends again (a format table's file among them) as well as its
 //! answers: once the route has asked the plane for its readiness, it takes them at each frame
@@ -229,7 +246,7 @@ struct Showing {
     /// When a later show or a detach replaced it; `None` while it shows.
     replaced_at: Option<u64>,
     /// The hold of its surface's block, kept until the release (the module doc, "Answers").
-    _hold: Arc<DisplayHold>,
+    hold: Arc<DisplayHold>,
 }
 
 /// Where the route stands after a release that came late.
@@ -380,7 +397,8 @@ impl DirectRoute {
     }
 
     /// Looks at the route with no frame drawn, at `now`, a refresh `refresh` nanoseconds (the
-    /// module doc, "When the route looks"): takes the compositor's events, reads its releases and
+    /// module doc, "When the route looks"): takes the compositor's events, takes a surface the
+    /// display let go of off the plane ("A surface the display let go of"), reads its releases and
     /// acts on a late one, as each frame does ([`DirectRoute::tick`]). Answers how long until the
     /// route must look again, where it waits on a release, and whether the window must draw a
     /// frame of its own: where this look took the plane's buffer off, which the window's own
@@ -388,6 +406,11 @@ impl DirectRoute {
     pub(crate) fn look(&mut self, now: u64, refresh: u64) -> (Option<u64>, bool) {
         let detached = self.detached_at;
         self.take_events();
+        // A surface the display let go of: off the plane now, its release then waited for as a
+        // replaced one's.
+        if self.shown.as_ref().is_some_and(|s| s.hold.handed()) {
+            self.detach(now);
+        }
         self.tick(now, refresh);
         let redraw = self.detached_at != detached;
         let next = self.next_look(refresh).map(|at| at.saturating_sub(now));
@@ -395,10 +418,11 @@ impl DirectRoute {
     }
 
     /// Whether the route waits on a release, the one state in which a look can answer a deadline
-    /// or ask a frame ([`DirectRoute::next_look`]): a route that waits on none is not looked at,
-    /// so a window that holds nothing on the plane pays nothing for its route between its frames.
+    /// or ask a frame ([`DirectRoute::next_look`]), or shows a surface the display let go of,
+    /// which its next look takes off: a route that does neither is not looked at, so a window
+    /// that holds nothing on the plane pays nothing for its route between its frames.
     pub(crate) fn waits(&self) -> bool {
-        !self.replaced.is_empty()
+        !self.replaced.is_empty() || self.shown.as_ref().is_some_and(|s| s.hold.handed())
     }
 
     /// Whether a detach of the plane waits for the window's own present to apply it
@@ -533,7 +557,7 @@ impl DirectRoute {
                     id,
                     point,
                     replaced_at: None,
-                    _hold: candidate.hold,
+                    hold: candidate.hold,
                 });
                 window_times::direct_shown();
                 Took::Plane
@@ -913,6 +937,7 @@ mod tests {
                     answers: Mutex::default(),
                     queued: true,
                     stamps: Default::default(),
+                    handed: Default::default(),
                 });
                 let chose = route.frame(Frame {
                     now,
@@ -1286,6 +1311,7 @@ mod tests {
                         answers: Mutex::default(),
                         queued: true,
                         stamps: Default::default(),
+                        handed: Default::default(),
                     }),
                 }),
                 blocked: None,
@@ -1332,6 +1358,7 @@ mod tests {
             answers: Mutex::default(),
             queued: true,
             stamps: Default::default(),
+            handed: Default::default(),
         })
     }
 

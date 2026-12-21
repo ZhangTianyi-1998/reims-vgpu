@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'reims-go/reims-vgpu'
+    if: github.repository == 'ZhangTianyi-1998/reims-vgpu'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -4407,7 +4407,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "testkit"))]
+    /// The objects the tables hold (used for snapshot refusal diagnostics and tests).
     pub fn object_count(&self) -> usize {
         let contexts: Vec<Arc<Context<P>>> =
             self.shared.contexts.lock().values().cloned().collect();

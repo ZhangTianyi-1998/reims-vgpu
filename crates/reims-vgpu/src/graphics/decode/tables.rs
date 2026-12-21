@@ -405,9 +405,7 @@ impl<P: Platform> Owned<P> {
         unsafe { self.0.as_ref() }
     }
 
-    /// Whether the entry is an object the host made, not an id that stands for a refused create
-    /// (for the tests).
-    #[cfg(any(test, feature = "testkit"))]
+    /// Whether the entry is an object the host made, not an id that stands for a refused create.
     fn made(&self) -> bool {
         !matches!(self.entry().handle, ObjHandle::Refused(_))
     }
@@ -1031,9 +1029,7 @@ impl<P: Platform> Context<P> {
         refused.collect()
     }
 
-    /// How many objects the table holds, not counting the ids that stand for a refused create
-    /// (for the tests).
-    #[cfg(any(test, feature = "testkit"))]
+    /// How many objects the table holds, not counting the ids that stand for a refused create.
     pub(crate) fn len(&self) -> usize {
         self.tables
             .read()

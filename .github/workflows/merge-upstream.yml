@@ -24,8 +24,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_BRANCH: intel-vm-suspend
-          UPSTREAM_REPO: steelbrain/reims-vgpu
-          UPSTREAM_BRANCH: master
+          UPSTREAM_REPO: reims-go/reims-vgpu
+          UPSTREAM_BRANCH: intel-vm-suspend
           GIT_AUTHOR_NAME: YXC0915
           GIT_AUTHOR_EMAIL: 62410385+yxc0915@users.noreply.github.com
           GIT_COMMITTER_NAME: 'github-actions[bot]'

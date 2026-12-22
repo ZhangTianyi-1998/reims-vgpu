@@ -1,0 +1,259 @@
+From 828402520c5a817383b48bd76418bd9e50859ce5 Mon Sep 17 00:00:00 2001
+From: Anees Iqbal <hello@aneesiqbal.ai>
+Date: Thu, 3 Dec 2026 16:12:27 -0800
+Subject: [PATCH] :bug: Copy into qemu-bundle where the host refuses a symbolic
+ link
+
+Configuring QEMU on a Windows host without Developer Mode or an
+administrator's rights stopped at symlink-install-tree.py: os.symlink fails
+there with WinError 1314, a required privilege not held, and the script
+raised on every error but EEXIST, after a line asking for Developer Mode.
+qemu-bundle only serves a run from the build tree; `ninja install`, which
+installs from the build, never reads it.
+
+Where os.symlink is refused, for any error but EEXIST, the script now copies
+the entry instead: a file with its metadata, a directory whole. An entry
+built after the configure step (the executables, built firmware, generated
+files) does not exist yet and is left out, which only a run from the build
+tree misses; one line says how many entries were copied and left out.
+
+tests/symlink-install-tree runs the script over a fake MESONINTROSPECT's
+install list in a scratch build directory: with os.symlink refused under
+three errnos, the bundle holds copies of the file and the directory, leaves
+out the entry not built yet, and configures again over its copies; and
+where the host makes links, it makes them, as before, and keeps them on a
+second run. meson test runs it in the suite scripts.
+---
+ scripts/symlink-install-tree.py               |  38 ++++-
+ tests/meson.build                             |   1 +
+ tests/symlink-install-tree/meson.build        |   7 +
+ .../symlink-install-tree-test.py              | 132 ++++++++++++++++++
+ 4 files changed, 174 insertions(+), 4 deletions(-)
+ create mode 100644 tests/symlink-install-tree/meson.build
+ create mode 100644 tests/symlink-install-tree/symlink-install-tree-test.py
+
+diff --git a/scripts/symlink-install-tree.py b/scripts/symlink-install-tree.py
+index b72563895c5668d5947a31f36d6105463c943ac7..5755c00015a9eddc2b08111708c0dfd3a015ba05 100644
+--- a/scripts/symlink-install-tree.py
++++ b/scripts/symlink-install-tree.py
+@@ -5,6 +5,7 @@
+ import json
+ import os
+ import shlex
++import shutil
+ import subprocess
+ import sys
+ 
+@@ -14,9 +15,26 @@ def destdir_join(d1: str, d2: str) -> str:
+     # c:\destdir + c:\prefix must produce c:\destdir\prefix
+     return str(PurePath(d1, *PurePath(d2).parts[1:]))
+ 
++# Where the host refuses a symbolic link (Windows without Developer Mode or
++# an administrator's rights: WinError 1314), the bundle gets a copy of each
++# file or directory the configure step finds instead. What is built later
++# (the executables, built firmware and generated files) has no copy, which
++# only a run from the build tree misses; `ninja install` installs it all.
++def copy_instead(source: str, bundle_dest: str) -> bool:
++    if os.path.isdir(source):
++        shutil.copytree(source, bundle_dest, dirs_exist_ok=True)
++    elif os.path.exists(source):
++        shutil.copy2(source, bundle_dest)
++    else:
++        return False
++    return True
++
+ introspect = os.environ.get('MESONINTROSPECT')
+ out = subprocess.run([*shlex.split(introspect), '--installed'],
+                      stdout=subprocess.PIPE, check=True).stdout
++refused = None
++copied = 0
++left_out = 0
+ for source, dest in json.loads(out).items():
+     bundle_dest = destdir_join('qemu-bundle', dest)
+     path = os.path.dirname(bundle_dest)
+@@ -28,9 +46,21 @@ def destdir_join(d1: str, d2: str) -> str:
+     try:
+         os.symlink(source, bundle_dest)
+     except BaseException as e:
+-        if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+-            if os.name == 'nt':
+-                print('Please enable Developer Mode to support soft link '
+-                      'without Administrator permission')
++        if isinstance(e, OSError) and e.errno == errno.EEXIST:
++            continue
++        if not isinstance(e, OSError):
+             print(f'error making symbolic link {dest}', file=sys.stderr)
+             raise e
++        refused = refused or e
++        try:
++            if copy_instead(source, bundle_dest):
++                copied += 1
++            else:
++                left_out += 1
++        except BaseException as e2:
++            print(f'error making symbolic link {dest} ({e}), or a copy',
++                  file=sys.stderr)
++            raise e2
++if refused:
++    print(f'symbolic links refused ({refused}): qemu-bundle holds copies of '
++          f'{copied} entries, and leaves out {left_out} not built yet')
+diff --git a/tests/meson.build b/tests/meson.build
+index 6769a1e7812f28bdfb6afb0a982ba80dc8e4d9c6..7ad4e4d0430c1ddd863153f934be071b7fa6a616 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -90,3 +90,4 @@ subdir('qtest')
+ subdir('migration-stress')
+ subdir('functional')
+ subdir('tracetool')
++subdir('symlink-install-tree')
+diff --git a/tests/symlink-install-tree/meson.build b/tests/symlink-install-tree/meson.build
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e08ac3ba17d4b38b5b38415c6105a1fbb3ee290
+--- /dev/null
++++ b/tests/symlink-install-tree/meson.build
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++test('symlink-install-tree',
++     python,
++     args: [meson.current_source_dir() / 'symlink-install-tree-test.py',
++            meson.project_source_root() / 'scripts' / 'symlink-install-tree.py'],
++     suite: ['scripts'])
+diff --git a/tests/symlink-install-tree/symlink-install-tree-test.py b/tests/symlink-install-tree/symlink-install-tree-test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..930c91aab92a88987921a643be99596d0295fa95
+--- /dev/null
++++ b/tests/symlink-install-tree/symlink-install-tree-test.py
+@@ -0,0 +1,132 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""symlink-install-tree-test.py SCRIPT: runs SCRIPT, scripts/symlink-install-tree.py,
++over a fake MESONINTROSPECT's install list in a scratch build directory: with
++os.symlink refused, as a Windows host without Developer Mode or an
++administrator's rights refuses it (WinError 1314), and as the host makes links
++where it does."""
++
++import contextlib
++import errno
++import io
++import json
++import os
++import runpy
++import shlex
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++SCRIPT = None
++
++
++def refusal(err):
++    """os.symlink's stand-in on a host that refuses links, with errno ERR."""
++    def symlink(*args, **kwargs):
++        raise OSError(err, 'A required privilege is not held by the client')
++    return symlink
++
++
++class InstallTree:
++    """A source tree with a file and a directory to install, an entry built
++    later (missing at configure time), and a build directory."""
++
++    def __init__(self, top):
++        self.top = Path(top)
++        src = self.top / 'src'
++        (src / 'keymaps').mkdir(parents=True)
++        (src / 'bios.bin').write_bytes(b'\x55\xaa firmware')
++        (src / 'keymaps' / 'en-us').write_text('map: en-us\n')
++        (src / 'keymaps' / 'de').write_text('map: de\n')
++        self.build = self.top / 'build'
++        self.build.mkdir()
++        self.installed = {
++            str(src / 'bios.bin'): '/prefix/share/qemu/bios.bin',
++            str(src / 'keymaps'): '/prefix/share/qemu/keymaps',
++            str(self.build / 'qemu-system-x86_64'): '/prefix/bin/qemu-system-x86_64',
++        }
++        listing = self.top / 'installed.json'
++        listing.write_text(json.dumps(self.installed))
++        fake = self.top / 'introspect.py'
++        fake.write_text('import sys\n'
++                        'assert sys.argv[1:] == ["--installed"], sys.argv\n'
++                        f'sys.stdout.write(open({listing.as_posix()!r}).read())\n')
++        self.introspect = shlex.join([Path(sys.executable).as_posix(),
++                                      fake.as_posix()])
++
++    def bundle(self, dest):
++        return self.build / 'qemu-bundle' / Path(*Path(dest).parts[1:])
++
++    def configure(self, symlink=None):
++        """Runs SCRIPT as meson's configure step does, in the build
++        directory, with os.symlink replaced by SYMLINK where given. Returns
++        what it printed."""
++        out = io.StringIO()
++        cwd = os.getcwd()
++        patch = (mock.patch('os.symlink', symlink) if symlink
++                 else contextlib.nullcontext())
++        try:
++            os.chdir(self.build)
++            with mock.patch.dict(os.environ,
++                                 {'MESONINTROSPECT': self.introspect}), \
++                    patch, contextlib.redirect_stdout(out):
++                runpy.run_path(SCRIPT, run_name='__main__')
++        finally:
++            os.chdir(cwd)
++        return out.getvalue()
++
++
++def links_allowed():
++    with tempfile.TemporaryDirectory() as d:
++        try:
++            os.symlink(d, os.path.join(d, 'link'))
++        except OSError:
++            return False
++    return True
++
++
++class SymlinkInstallTree(unittest.TestCase):
++
++    def test_refused_links_become_copies_whatever_the_errno(self):
++        for err in (errno.EINVAL, errno.EPERM, errno.EACCES):
++            with self.subTest(errno=errno.errorcode[err]), \
++                    tempfile.TemporaryDirectory() as top:
++                t = InstallTree(top)
++                said = t.configure(refusal(err))
++                bios = t.bundle('/prefix/share/qemu/bios.bin')
++                self.assertFalse(bios.is_symlink())
++                self.assertEqual(bios.read_bytes(), b'\x55\xaa firmware')
++                keymaps = t.bundle('/prefix/share/qemu/keymaps')
++                self.assertEqual(sorted(p.name for p in keymaps.iterdir()),
++                                 ['de', 'en-us'])
++                self.assertEqual((keymaps / 'de').read_text(), 'map: de\n')
++                # Built later: left out, not a failure.
++                self.assertFalse(
++                    t.bundle('/prefix/bin/qemu-system-x86_64').exists())
++                self.assertIn('symbolic links refused', said)
++                self.assertIn('copies of 2 entries, and leaves out 1', said)
++                # Configured again over the copies.
++                t.configure(refusal(err))
++                self.assertEqual(bios.read_bytes(), b'\x55\xaa firmware')
++
++    @unittest.skipUnless(links_allowed(), 'this host makes no symbolic links')
++    def test_links_where_the_host_makes_them(self):
++        with tempfile.TemporaryDirectory() as top:
++            t = InstallTree(top)
++            said = t.configure()
++            for source, dest in t.installed.items():
++                link = t.bundle(dest)
++                self.assertTrue(link.is_symlink(), dest)
++                self.assertEqual(os.readlink(link), source)
++            self.assertNotIn('refused', said)
++            # Configured again: the links exist, and are kept.
++            self.assertEqual(t.configure(), '')
++
++
++if __name__ == '__main__':
++    if len(sys.argv) < 2:
++        sys.exit(__doc__)
++    SCRIPT = sys.argv.pop(1)
++    unittest.main()

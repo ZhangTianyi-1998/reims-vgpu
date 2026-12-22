@@ -1,0 +1,7 @@
+# Patch queue, in the order the patches are applied (see patches/README.md).
+# One patch per line: <target> <file> [full reims-vgpu commit].
+# Runtime components are built from the pinned Reims-Go organization forks.
+# The queue is reserved for temporary patches to those pinned checkouts.
+# CI (runtime-preview.yml via scripts/apply-patch-series.ps1) and
+# scripts/pack-runtime.ps1 both read this file; add or retire patches here.
+vendor/qemu qemu-copy-bundle-when-symlinks-refused.patch d9c9bbb7e87844d1a1981440c10e453c6eda56a9

@@ -1,0 +1,11 @@
+# Licensing for `patches/`
+
+Unlike the rest of the Reims-Go repository (which is licensed under the Apache
+License, Version 2.0), patch files in this directory are intended to be applied
+to and contributed back to their respective upstream repositories. To maintain
+strict license compatibility with each target codebase:
+
+- `qemu-*.patch` (targeting `vendor/qemu` / QEMU) are licensed under
+  **GPL-2.0-or-later**.
+- `reims-*.patch` (targeting `steelbrain/reims-vgpu` or `steelbrain/reims-util`) are
+  dual-licensed under **GPL-2.0-or-later OR LGPL-3.0-or-later**.

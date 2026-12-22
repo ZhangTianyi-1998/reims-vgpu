@@ -1384,16 +1384,17 @@ the library and `ninja -j12 qemu-system-x86_64.exe` 293 s, beside SDL
   memory cannot be disabled on this host") and exits, so a Windows host's
   `-machine` leaves it out.
 - **Nested virtualization.** `reims-ctl` runs an x86-64 VM on
-  `-accel whpx,nested-virt=off` where the QEMU it runs lists `nested-virt`
-  in `-object whpx-accel,help`, and on `-accel whpx` where it does not, as a
-  QEMU ends at its start on an accelerator property it does not know.
-  Without the switch, QEMU gives the partition nested virtualization
-  wherever the host's processor features offer it (`NestedVirtSupport`,
-  which the Windows host's i7-8700B (Mac mini 2018, Windows 11 build 26300)
-  reports). The guest has no VMX either way: WHPX answers CPUID leaf 1 from
-  QEMU's CPU model, whose bit is clear in `reims-ctl`'s
-  `Skylake-Client-noTSX-IBRS`, and `reims-ctl` adds `vmx=on` only on a Linux
-  host whose KVM offers it.
+  `-accel whpx,nested-virt=on` where the VM's effective CPU has VMX, and on
+  `-accel whpx,nested-virt=off` where it does not. The property is passed
+  only where the QEMU it runs lists `nested-virt` in
+  `-object whpx-accel,help`; an older QEMU gets `-accel whpx`, as it ends at
+  its start on an accelerator property it does not know. Reims-Go enables
+  VMX with `-global driver=x86_64-cpu,property=vmx,value=on`, and a VM's
+  `cpu_flags` may also set it. The flags come after that global property, so
+  their last `vmx=on` or `vmx=off` decides, then `+vmx` turns it on and
+  `-vmx` turns it off, with `-vmx` last. Without VMX, WHPX answers CPUID
+  leaf 1 from QEMU's CPU model, whose bit is clear in `reims-ctl`'s
+  `Skylake-Client-noTSX-IBRS`.
   **Measured** on that host (2026-12-07, reims-ctl `57b71e38`, QEMU at
   `cb715e98`), six cold boots of a macOS 26.7.2 guest on the reims-graphics
   device, alternating `-accel whpx` and the switch in `reims-ctl`'s command,

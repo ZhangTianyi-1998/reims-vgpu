@@ -581,10 +581,29 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ]);
     }
     let accel = if c.profile.accel(ctx.host) == "whpx" && ctx.whpx_has_nested_virt {
-        // Reims-Go writes this global when the user enables nested virtualization for the VM.
-        if c.extra_args.windows(2).any(|pair| {
+        let mut vmx = c.extra_args.windows(2).any(|pair| {
             pair[0] == "-global" && pair[1] == "driver=x86_64-cpu,property=vmx,value=on"
-        }) {
+        });
+        // QEMU applies the VM's name=value flags after Reims-Go's global property, then + and -
+        // flags, with - last. Track each group so the effective VMX setting matches QEMU's.
+        let mut plus_vmx = false;
+        let mut minus_vmx = false;
+        for flag in q.cpu_flags.split(',').map(str::trim) {
+            match flag {
+                "vmx=on" => vmx = true,
+                "vmx=off" => vmx = false,
+                "+vmx" => plus_vmx = true,
+                "-vmx" => minus_vmx = true,
+                _ => {}
+            }
+        }
+        if plus_vmx {
+            vmx = true;
+        }
+        if minus_vmx {
+            vmx = false;
+        }
+        if vmx {
             "whpx,nested-virt=on"
         } else {
             "whpx,nested-virt=off"
@@ -3070,32 +3089,68 @@ pub(crate) mod tests {
         assert!(!arm_inv.args.iter().any(|a| a.contains("sha-ni")));
     }
 
+    /// WHPX enables nested virtualization exactly where the VM's effective CPU has VMX. Reims-Go
+    /// enables it with a global CPU property, which a later flag in `cpu_flags` may override.
     #[test]
-    fn whpx_nested_virt_follows_the_reims_go_vmx_setting() {
+    fn whpx_nested_virt_follows_the_vms_effective_vmx_setting() {
         let windows = Host {
             arch: Arch::X86_64,
             os: Os::Windows,
         };
-        let accel_for = |host: Host, whpx_has_nested_virt: bool, enabled: bool| {
+        let accel_for =
+            |host: Host, whpx_has_nested_virt: bool, global: bool, cpu_flags: &str| {
             let c = Ctx {
                 whpx_has_nested_virt,
                 ..ctx(host)
             };
             let mut vm = q35_vm();
-            if enabled {
+            if global {
                 vm.config.extra_args = vec![
                     "-global".into(),
                     "driver=x86_64-cpu,property=vmx,value=on".into(),
                 ];
             }
+            vm.config.q35.as_mut().unwrap().cpu_flags = cpu_flags.into();
             let inv = invocation(&vm, &c).unwrap();
             let i = inv.args.iter().position(|x| x == "-accel").unwrap();
             inv.args[i + 1].clone()
         };
-        assert_eq!(accel_for(windows, true, true), "whpx,nested-virt=on");
-        assert_eq!(accel_for(windows, true, false), "whpx,nested-virt=off");
-        assert_eq!(accel_for(windows, false, true), "whpx");
-        assert_eq!(accel_for(linux(), true, true), "kvm");
+        let flags = default_cpu_flags();
+        assert_eq!(
+            accel_for(windows, true, true, &flags),
+            "whpx,nested-virt=on"
+        );
+        assert_eq!(
+            accel_for(windows, true, false, &format!("{flags},vmx=on")),
+            "whpx,nested-virt=on"
+        );
+        assert_eq!(
+            accel_for(windows, true, false, &format!("{flags},+vmx")),
+            "whpx,nested-virt=on"
+        );
+        assert_eq!(
+            accel_for(windows, true, true, &format!("{flags},vmx=off")),
+            "whpx,nested-virt=off"
+        );
+        assert_eq!(
+            accel_for(windows, true, true, &format!("{flags},-vmx")),
+            "whpx,nested-virt=off"
+        );
+        assert_eq!(
+            accel_for(windows, true, false, &format!("{flags},vmx=off,+vmx")),
+            "whpx,nested-virt=on"
+        );
+        assert_eq!(
+            accel_for(windows, true, false, &format!("{flags},+vmx,-vmx")),
+            "whpx,nested-virt=off"
+        );
+        assert_eq!(
+            accel_for(windows, true, true, &format!("{flags},-vmx,vmx=on")),
+            "whpx,nested-virt=on"
+        );
+        assert_eq!(accel_for(windows, true, false, &flags), "whpx,nested-virt=off");
+        assert_eq!(accel_for(windows, false, true, &flags), "whpx");
+        assert_eq!(accel_for(linux(), true, true, &flags), "kvm");
     }
 
     #[test]

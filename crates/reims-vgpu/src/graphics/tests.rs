@@ -17235,9 +17235,9 @@ fn an_x86_64_guest_is_listed_no_paravirtual_decoder_or_encoder() {
     assert_eq!(vt_features(&paravirt::Host::new(x86_decoders)), 0);
 }
 
-/// The pool takes as many of the addresses its config gives as an integrated GPU's memory heaps
-/// hold, every heap summed, rounded up to 2 MiB, from their start, and stops at their end where
-/// they hold less; a device with no pool answers no range
+/// The pool takes as many of the addresses its config gives as the GPU's memory heaps hold,
+/// every heap summed, rounded up to 2 MiB, from their start, and stops at their end where they
+/// hold less; a device with no pool answers no range
 #[test]
 fn the_pool_s_range_is_the_gpu_s_memory_heaps_at_most_the_addresses_given() {
     const BASE: u64 = 52 << 30;
@@ -17275,35 +17275,6 @@ fn the_pool_s_range_is_the_gpu_s_memory_heaps_at_most_the_addresses_given() {
     );
     let raised = Arc::new(AtomicU32::new(0));
     assert_eq!(headless(&raised).pool_range(), None);
-}
-
-/// A discrete GPU's pool uses its device-local budget, not every heap summed: system memory
-/// beside its own cannot enlarge the guest's pool.
-#[test]
-fn a_discrete_gpu_s_pool_range_is_its_own_memory_budget() {
-    const BASE: u64 = 52 << 30;
-    let platform = Arc::new(FakePlatform::new());
-    platform.device().set_integrated(false);
-    let config = GraphicsConfig {
-        callbacks: GraphicsCallbacks {
-            pool_add: Some(Arc::new(|_, _, _| {})),
-            pool_remove: Some(Arc::new(|_, _| {})),
-            ..GraphicsCallbacks::default()
-        },
-        pool: Some(PoolConfig {
-            physical_address: BASE,
-            physical_length: 43 << 30,
-        }),
-        ..GraphicsConfig::default()
-    };
-    let device = GraphicsDevice::with_platform(platform, config).unwrap();
-    assert_eq!(
-        device.pool_range(),
-        Some(PoolConfig {
-            physical_address: BASE,
-            physical_length: FAKE_OWN_MEMORY.next_multiple_of(2 << 20),
-        })
-    );
 }
 
 /// The pool's range holds the GPU's memory heaps at most the guest's RAM that the config's memory

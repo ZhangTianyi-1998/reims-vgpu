@@ -987,17 +987,22 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let clock = Arc::clone(&platform);
             let pool = CompilePool::new(Box::new(move || clock.clock().now_mono()));
             let identity = gpu_device.identity_caps();
-            // The GPU's memory heaps, summed, which size the guest's Shared pool's range below,
-            // at most the guest's RAM.
-            let memory_heaps = gpu_device.memory_heaps_total();
+            // A discrete GPU's Shared pool is bounded by its own device-local budget. Its other
+            // heaps are system memory, which the guest's pages already hold. An integrated GPU's
+            // heaps are all system memory, and its pool may use their sum up to the guest's RAM.
+            let pool_capacity = if gpu_device.is_integrated() {
+                gpu_device.memory_heaps_total()
+            } else {
+                gpu_device.own_memory_budget()
+            };
             // The source of the guest's pool's blocks and of its contexts' Private blocks: the
             // platform's where it gives blocks (metal2vulkan-runtime's), else the process's own
             // memory for the pool and the host's picks of Private addresses.
             let block_source = platform.block_source(&gpu_device);
-            // The guest's Shared pool, its blocks the source's. Its range is what the GPU's
-            // memory heaps hold, at most the guest's RAM, of the addresses the host can give.
+            // The guest's Shared pool, its blocks the source's. Its range is the capacity above,
+            // at most the guest's RAM, of the addresses the host can give.
             let shared_pool = match pool_host {
-                Some((room, host)) => match pool_range(room, memory_heaps, guest_ram) {
+                Some((room, host)) => match pool_range(room, pool_capacity, guest_ram) {
                     Some(range) => {
                         let clock = Arc::clone(&platform);
                         let now = Box::new(move || clock.clock().now_mono());
@@ -1013,12 +1018,12 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                         };
                         log::info!(
                             "pool: {} MiB of guest addresses at {:#x}, of {} MiB the host can \
-                             give, for the GPU's {} MiB of memory heaps, {ram}; its blocks are \
+                             give, for the GPU's {} MiB of pool capacity, {ram}; its blocks are \
                              {form}",
                             range.physical_length >> 20,
                             range.physical_address,
                             room.physical_length >> 20,
-                            memory_heaps >> 20
+                            pool_capacity >> 20
                         );
                         Some(Pool::new(range, guest_ram, host, now, source)?)
                     }

@@ -207,10 +207,8 @@ pub struct Ctx {
     pub sound: crate::os::SoundDevices,
     /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
     pub nested_vmx: bool,
-    /// Whether an x86-64 VM on WHPX runs in a partition without nested virtualization
-    /// (`-accel whpx,nested-virt=off`), which its guest has no VMX to use: only a VM on KVM gets
-    /// `vmx=on`. Set where the QEMU it runs has `whpx-accel`'s `nested-virt`.
-    pub whpx_nested_virt_off: bool,
+    /// Whether this QEMU accepts the WHPX accelerator's nested-virt property.
+    pub whpx_has_nested_virt: bool,
     /// What an x86-64 guest's CPU line names in place of reims-ctl's own model on a host whose
     /// CPU lacks AVX2 ([`crate::host::host_model_without_avx2`]); None on any other host.
     pub model_without_avx2: Option<crate::host::HostModel>,
@@ -582,8 +580,15 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             &format!("memory-backend-ram,id=ram,size={mem},share=on"),
         ]);
     }
-    let accel = if c.profile.accel(ctx.host) == "whpx" && ctx.whpx_nested_virt_off {
-        "whpx,nested-virt=off"
+    let accel = if c.profile.accel(ctx.host) == "whpx" && ctx.whpx_has_nested_virt {
+        // Reims-Go writes this global when the user enables nested virtualization for the VM.
+        if c.extra_args.windows(2).any(|pair| {
+            pair[0] == "-global" && pair[1] == "driver=x86_64-cpu,property=vmx,value=on"
+        }) {
+            "whpx,nested-virt=on"
+        } else {
+            "whpx,nested-virt=off"
+        }
     } else {
         c.profile.accel(ctx.host)
     };
@@ -1425,7 +1430,7 @@ pub(crate) mod tests {
                 input: true,
             },
             nested_vmx: false,
-            whpx_nested_virt_off: false,
+            whpx_has_nested_virt: false,
             model_without_avx2: None,
             avx512_xstate: false,
             cpu_extra_features: Vec::new(),
@@ -3065,27 +3070,32 @@ pub(crate) mod tests {
         assert!(!arm_inv.args.iter().any(|a| a.contains("sha-ni")));
     }
 
-    /// A Windows host's x86-64 VM runs on `-accel whpx,nested-virt=off` where the QEMU it runs has
-    /// `whpx-accel`'s `nested-virt`, and on `-accel whpx` where it has not; KVM's accelerator takes
-    /// no such switch.
     #[test]
-    fn a_whpx_vm_leaves_nested_virtualization_off_where_qemu_has_the_switch() {
+    fn whpx_nested_virt_follows_the_reims_go_vmx_setting() {
         let windows = Host {
             arch: Arch::X86_64,
             os: Os::Windows,
         };
-        let accel_for = |host: Host, whpx_nested_virt_off: bool| {
+        let accel_for = |host: Host, whpx_has_nested_virt: bool, enabled: bool| {
             let c = Ctx {
-                whpx_nested_virt_off,
+                whpx_has_nested_virt,
                 ..ctx(host)
             };
-            let inv = invocation(&q35_vm(), &c).unwrap();
+            let mut vm = q35_vm();
+            if enabled {
+                vm.config.extra_args = vec![
+                    "-global".into(),
+                    "driver=x86_64-cpu,property=vmx,value=on".into(),
+                ];
+            }
+            let inv = invocation(&vm, &c).unwrap();
             let i = inv.args.iter().position(|x| x == "-accel").unwrap();
             inv.args[i + 1].clone()
         };
-        assert_eq!(accel_for(windows, true), "whpx,nested-virt=off");
-        assert_eq!(accel_for(windows, false), "whpx");
-        assert_eq!(accel_for(linux(), true), "kvm");
+        assert_eq!(accel_for(windows, true, true), "whpx,nested-virt=on");
+        assert_eq!(accel_for(windows, true, false), "whpx,nested-virt=off");
+        assert_eq!(accel_for(windows, false, true), "whpx");
+        assert_eq!(accel_for(linux(), true, true), "kvm");
     }
 
     #[test]

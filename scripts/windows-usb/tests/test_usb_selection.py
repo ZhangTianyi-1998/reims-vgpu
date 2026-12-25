@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 import struct
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import driver_pipe
 from attach import choose_device, confirm_selection, device_key, main, read_configuration
 from usb_device import UsbDevice, filtered_device
 from usb_hub import Connection, forwardable_configurations
@@ -37,6 +39,12 @@ def candidate(instance, product, revision, port):
 
 
 class SelectionTest(unittest.TestCase):
+    def test_single_bluetooth_radio_requires_explicit_selection(self):
+        radio = dict(candidate("FIXTURE_RADIO", 0x0001, 0x100, 1), bluetooth=True)
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "--device"):
+            choose_device([radio], None)
+        self.assertIs(choose_device([radio], device_key(radio)), radio)
+
     def test_identical_models_require_an_instance_selection(self):
         first = candidate("FIXTURE_ONE", 0x12A8, 0x1000, 1)
         second = candidate("FIXTURE_TWO", 0x12A8, 0x1000, 2)
@@ -151,6 +159,43 @@ class DescriptorTest(unittest.TestCase):
                         [(expected, 2, 9), (expected, 2, 4)]):
             with self.subTest(exposed=exposed), self.assertRaisesRegex(OSError, "unique"):
                 self.filtered(info, exposed)
+
+
+class BluetoothDriverTest(unittest.TestCase):
+    def test_bundled_wdi_helper_is_used_when_present(self):
+        expected = Path(driver_pipe.__file__).resolve().parent.parent / "deps" / "libwdi" / "wdi-simple.exe"
+        with patch("pathlib.Path.is_file", return_value=True):
+            self.assertEqual(driver_pipe.wdi_simple(), expected)
+        with patch("pathlib.Path.is_file", return_value=False):
+            self.assertIsNone(driver_pipe.wdi_simple())
+
+    def test_wdi_path_is_passed_to_the_elevated_worker(self):
+        helper = Path("C:/runtime/deps/libwdi/wdi-simple.exe")
+        arguments = driver_pipe.worker_arguments(Path("C:/runtime/driver"), "a" * 32, True, helper)
+        self.assertEqual(arguments[arguments.index("-WdiSimple") + 1], str(helper))
+        self.assertIn("-ManagedSession", arguments)
+
+    def test_session_wdi_path_is_forwarded_to_run(self):
+        device = candidate("FIXTURE", 0x8087, 0x0026, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vm_dir, driver_dir = root / "vm", root / "driver"
+            vm_dir.mkdir()
+            driver_dir.mkdir()
+            (vm_dir / "qemu.pid").write_text("1\n", encoding="ascii")
+            relay = root / "relay.exe"
+            helper = root / "wdi-simple.exe"
+            relay.write_bytes(b"relay")
+            helper.write_bytes(b"helper")
+            guest = Mock()
+            output = StringIO()
+            with patch("attach.list_devices", return_value=[device]), \
+                    patch("attach.Guest", return_value=guest), \
+                    patch("attach.run", return_value=True) as run, redirect_stdout(output):
+                self.assertEqual(main(["--device", device_key(device), "--vm-dir", str(vm_dir),
+                                       "--driver-dir", str(driver_dir), "--relay", str(relay),
+                                       "--wdi-simple", str(helper)]), 0)
+            self.assertEqual(run.call_args.args[3:], (None, helper.resolve()))
 
 
 if __name__ == "__main__":

@@ -156,7 +156,7 @@ def hardware_identity(device):
 
 def print_devices(devices):
     if not devices:
-        print("No USB composite devices are available to select.")
+        print("No USB composite devices or USB Bluetooth radios are available to select.")
     for device in devices:
         vendor, product, _ = hardware_identity(device)
         name = device_name(device)
@@ -167,7 +167,7 @@ def device_name(device):
     name = "".join(char for char in device["name"] if char.isprintable()).strip()
     instance = device["id"].rsplit("\\", 1)[-1]
     if not name or "usb\\vid_" in name.lower() or (instance and instance.lower() in name.lower()):
-        return "USB composite device"
+        return "USB Bluetooth radio" if device.get("bluetooth") else "USB composite device"
     return name[:80]
 
 
@@ -197,7 +197,7 @@ def choose_device(devices, selector):
         if len(matching) != 1:
             raise ValueError("USB selection is invalid or ambiguous. Refresh with --list.")
         return matching[0]
-    if len(devices) == 1:
+    if len(devices) == 1 and not devices[0].get("bluetooth"):
         return devices[0]
     print_devices(devices)
     raise ValueError("Use --list and pass the selected device key with --device.")
@@ -447,7 +447,7 @@ def bridge(guest, device, present, state=None):
                     state.descriptor_read()
 
 
-def run(guest, directory, device, state=None):
+def run(guest, directory, device, state=None, wdi=None):
     try:
         from usb_device import UsbDevice, backend_from
     except ModuleNotFoundError as exc:
@@ -470,14 +470,16 @@ def run(guest, directory, device, state=None):
         if cancelled():
             raise SessionCancelled
         with driver_session(directory, device["id"], managed=state is not None,
-                            report=state.report if state else None) as driver:
+                            report=state.report if state else None, wdi=wdi) as driver:
             selected = driver.expect("selected", cancelled=cancelled)
             if not confirm_selection(device, selected):
                 raise RuntimeError("The USB device changed before capture")
             read_configuration(hub, identity)
             driver.stream.write(b"B")
-            driver.expect("replug", cancelled=cancelled)
-            text = "Unplug the selected USB device, then reconnect it to the same port."
+            step = driver.expect("replug", cancelled=cancelled)
+            text = ("Restarting the selected Bluetooth radio. Windows Bluetooth connections will drop."
+                    if step.get("restarting_radio") else
+                    "Unplug the selected USB device, then reconnect it to the same port.")
             print(text, flush=True)
             if state:
                 state.report("replug", text)
@@ -503,6 +505,7 @@ def main(argv=None):
     parser.add_argument("--qmp", type=Path, help="QMP socket path, if outside the VM directory")
     parser.add_argument("--relay", type=Path, default=Path(__file__).with_name("qmp-relay.exe"))
     parser.add_argument("--driver-dir", type=Path, help="Verified libusb-win32 bin/amd64 directory")
+    parser.add_argument("--wdi-simple", type=Path, help="Pinned libwdi wdi-simple.exe")
     parser.add_argument("--session-dir", type=Path, help="Directory for managed session status and cancellation")
     args = parser.parse_args(argv)
     if (args.list or args.list_json) and args.session_dir:
@@ -527,7 +530,8 @@ def main(argv=None):
         # Windows AF_UNIX sockets are reparse points that pathlib cannot resolve.
         qmp_path = (args.qmp if args.qmp else directory / "qmp.sock").absolute()
         guest = Guest(directory, qmp_path, args.relay.resolve(strict=True))
-        proof = run(guest, args.driver_dir.resolve(strict=True), device, state)
+        wdi = args.wdi_simple.resolve(strict=True) if args.wdi_simple else None
+        proof = run(guest, args.driver_dir.resolve(strict=True), device, state, wdi)
         if not proof:
             raise RuntimeError("The guest did not read the USB device descriptor before the session ended.")
         if state:

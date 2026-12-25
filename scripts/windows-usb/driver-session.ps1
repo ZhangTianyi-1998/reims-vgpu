@@ -1,11 +1,12 @@
 #requires -Version 7.0
 # Based on MonchiLin/reims-vgpu@5e69f1ba9d0f0267a670a1fb836b794184ec36bf.
-# Only the temporary upper-filter transaction runs elevated. Plug changes are user-controlled.
+# Only the selected device's filter transaction runs elevated.
 [CmdletBinding(DefaultParameterSetName = 'Session')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Session')][string]$DriverDir,
     [Parameter(Mandatory, ParameterSetName = 'Session')][ValidateRange(1, 2147483647)][int]$OwnerPid,
     [Parameter(Mandatory, ParameterSetName = 'Session')][ValidatePattern('\A[a-f0-9]{32}\z', Options = 'CultureInvariant')][string]$Token,
+    [Parameter(ParameterSetName = 'Session')][string]$WdiSimple,
     [Parameter(ParameterSetName = 'Session')][switch]$ManagedSession,
     [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$Recover,
     [Parameter(Mandatory, ParameterSetName = 'ListDevices')][switch]$ListDevices
@@ -16,6 +17,7 @@ $script:settings = @('UpperFilters')
 $script:idPattern = '\AUSB\\VID_[0-9a-f]{4}&PID_[0-9a-f]{4}\\[a-z0-9_&.-]{1,200}\z'
 $script:hardwarePattern = '\AUSB\\VID_[0-9a-f]{4}&PID_[0-9a-f]{4}&REV_[0-9a-f]{4}\z'
 $script:driverPattern = '\A\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\\[0-9]{4}\z'
+$script:bluetoothDriverPattern = '\A\{e0cbf06c-cd8b-4647-bb8a-263b43f0f974\}\\[0-9]{4}\z'
 $script:legacyHardwareId = 'USB\VID_05AC&PID_12AB&REV_1503'
 $script:legacyDriverPattern = '\A\{88bae032-5a81-49f0-bc3d-a4ff138216d6\}\\[0-9]{4}\z'
 $script:control = 'SYSTEM\CurrentControlSet'
@@ -26,6 +28,7 @@ $script:unplugTimeoutSeconds = 90
 $script:activeTimeoutSeconds = 180
 # From libusb-win32-bin-1.4.0.2.zip, bin/amd64/libusb0.sys.
 $script:driverSha256 = 'CDA0070FE4F7C5DE5D3BB06FA6D7E29E6F6740C0F2FA319FB5C1AF235D78D616'
+$script:wdiSha256 = 'E13085AEC8B2DF45460AB6E6814C9982895EF2E424C3DB577EE7FBBC8F4DCEF0'
 
 function Refuse([string]$Message) { throw [System.ApplicationException]::new($Message) }
 
@@ -49,6 +52,10 @@ using Microsoft.Win32.SafeHandles;
 public static class ReimsUsb {
     [DllImport("cfgmgr32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
     static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
+    [DllImport("cfgmgr32.dll", ExactSpelling=true)]
+    static extern uint CM_Get_Parent(out uint parent, uint node, uint flags);
+    [DllImport("cfgmgr32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+    static extern uint CM_Get_Device_IDW(uint node, System.Text.StringBuilder id, uint size, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling=true)]
     static extern uint CM_Set_DevNode_Registry_PropertyW(uint node, uint property, byte[] data, uint length, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling=true)]
@@ -81,6 +88,25 @@ public static class ReimsUsb {
     public static bool Started(string id) {
         return CM_Locate_DevNodeW(out uint n, id, 0) == 0 &&
             CM_Get_DevNode_Status(out uint flags, out uint problem, n, 0) == 0 && (flags & 8) != 0 && problem == 0;
+    }
+    public sealed class UsbLocation {
+        public string Hub, Driver;
+        public int Port;
+    }
+    public static UsbLocation Location(string id) {
+        var parentId = new System.Text.StringBuilder(200); // MAX_DEVICE_ID_LEN
+        if (CM_Locate_DevNodeW(out uint node, id, 0) != 0 || CM_Get_Parent(out uint parent, node, 0) != 0 ||
+            CM_Get_Device_IDW(parent, parentId, (uint)parentId.Capacity, 0) != 0) return null;
+        var key = new PropertyKey { Format = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), Id = 30 }; // Address
+        byte[] address = new byte[4];
+        uint size = (uint)address.Length;
+        if (ReadProperty(node, ref key, out uint type, address, ref size, 0) != 0 || type != 7 || size != 4) return null;
+        key.Id = 11; // Driver (software key)
+        byte[] driver = new byte[256];
+        size = (uint)driver.Length;
+        if (ReadProperty(node, ref key, out type, driver, ref size, 0) != 0 || type != 18 || size < 2 || size % 2 != 0) return null;
+        return new UsbLocation { Hub = parentId.ToString(), Port = BitConverter.ToInt32(address, 0),
+            Driver = System.Text.Encoding.Unicode.GetString(driver, 0, (int)size).TrimEnd('\0') };
     }
     public static long Arrival(string id) {
         var key = new PropertyKey { Format = new Guid("83da6326-97a6-4088-9453-a1923f573b29"), Id = 102 };
@@ -134,6 +160,84 @@ public static class ReimsUsb {
             } finally { Marshal.FreeHGlobal(data); }
         }
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct DeviceInfoData {
+        public uint Size;
+        public Guid ClassGuid;
+        public uint DevInst;
+        public UIntPtr Reserved;
+    }
+    [StructLayout(LayoutKind.Sequential, Pack=1, CharSet=CharSet.Unicode)]
+    struct DriverInfoData {
+        public uint Size;
+        public uint DriverType;
+        public UIntPtr Reserved;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string Description;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string Manufacturer;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string Provider;
+        public long DriverDate;
+        public ulong DriverVersion;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct InstallParameters {
+        public uint Size, Flags, FlagsEx;
+        public IntPtr Parent;
+        public IntPtr MessageHandler, MessageContext, FileQueue, ClassInstallReserved;
+        public uint Reserved;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string DriverPath;
+    }
+    [DllImport("setupapi.dll", SetLastError=true)]
+    static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr classGuid, IntPtr owner);
+    [DllImport("setupapi.dll", SetLastError=true)]
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern bool SetupDiOpenDeviceInfoW(IntPtr set, string id, IntPtr parent, uint flags,
+        ref DeviceInfoData device);
+    [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern bool SetupDiGetDeviceInstallParamsW(IntPtr set, ref DeviceInfoData device,
+        ref InstallParameters parameters);
+    [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern bool SetupDiSetDeviceInstallParamsW(IntPtr set, ref DeviceInfoData device,
+        ref InstallParameters parameters);
+    [DllImport("setupapi.dll", SetLastError=true)]
+    static extern bool SetupDiBuildDriverInfoList(IntPtr set, ref DeviceInfoData device, uint type);
+    [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern bool SetupDiEnumDriverInfoW(IntPtr set, ref DeviceInfoData device, uint type,
+        uint index, ref DriverInfoData driver);
+    [DllImport("newdev.dll", SetLastError=true)]
+    static extern bool DiInstallDevice(IntPtr parent, IntPtr set, ref DeviceInfoData device,
+        ref DriverInfoData driver, uint flags, out bool reboot);
+
+    // DI_ENUMSINGLEINF limits setup to the selected INF. DiInstallDevice then
+    // binds that package to one PnP instance instead of every matching device.
+    public static string InstallDriver(string id, string inf) {
+        IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+        if (set == new IntPtr(-1)) throw new Win32Exception();
+        try {
+            var device = new DeviceInfoData { Size = (uint)Marshal.SizeOf<DeviceInfoData>() };
+            if (!SetupDiOpenDeviceInfoW(set, id, IntPtr.Zero, 0, ref device))
+                throw new Win32Exception();
+            var parameters = new InstallParameters { Size = (uint)Marshal.SizeOf<InstallParameters>() };
+            if (!SetupDiGetDeviceInstallParamsW(set, ref device, ref parameters))
+                throw new Win32Exception();
+            parameters.Flags |= 0x00010000;
+            parameters.DriverPath = inf;
+            if (!SetupDiSetDeviceInstallParamsW(set, ref device, ref parameters))
+                throw new Win32Exception();
+            const uint compatible = 2; // SPDIT_COMPATDRIVER
+            if (!SetupDiBuildDriverInfoList(set, ref device, compatible))
+                throw new Win32Exception();
+            var driver = new DriverInfoData { Size = (uint)Marshal.SizeOf<DriverInfoData>() };
+            if (!SetupDiEnumDriverInfoW(set, ref device, compatible, 0, ref driver))
+                throw new ApplicationException("The staged driver does not match the selected device.");
+            if (!DiInstallDevice(IntPtr.Zero, set, ref device, ref driver, 0, out bool reboot))
+                throw new Win32Exception();
+            if (reboot) throw new ApplicationException("Windows requires a restart to switch this driver.");
+            return driver.Description;
+        } finally {
+            SetupDiDestroyDeviceInfoList(set);
+        }
+    }
     public static bool IsClient(NamedPipeServerStream pipe, int expected) {
         return GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint pid) && pid == expected;
     }
@@ -185,7 +289,7 @@ function Read-DeviceSelection($Pipe, $Owner, [int]$TimeoutSeconds = 45) {
         if ($read.Result -ne 1) { Refuse 'The USB helper disconnected before selecting a device.' }
         if ($buffer[0] -eq 10) {
             $id = [Text.Encoding]::ASCII.GetString($line.ToArray())
-            if ($id -notmatch $script:idPattern) { Refuse 'Select a USB composite parent device.' }
+            if ($id -notmatch $script:idPattern) { Refuse 'Select a physical USB device.' }
             return $id
         }
         if ($buffer[0] -lt 32 -or $buffer[0] -gt 126) { Refuse 'Invalid USB device selection.' }
@@ -290,13 +394,20 @@ function Test-ParentHardwareId([string]$Id, [string]$HardwareId) {
     return $HardwareId.StartsWith("$parent&REV_", [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-DeviceDriver($Service, $Driver, $CompatibleIds) {
+    if ($Driver -match $script:bluetoothDriverPattern) {
+        return $Service -eq 'BTHUSB' -and $CompatibleIds -contains 'USB\Class_E0&SubClass_01&Prot_01'
+    }
+    return $Service -eq 'usbccgp' -and $Driver -match $script:driverPattern
+}
+
 function Read-DeviceIdentity([string]$Id) {
     if ($Id -notmatch $script:idPattern) { return }
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$script:control\Enum\$Id")
     if (-not $key) { return }
     try {
         $driver = $key.GetValue('Driver')
-        if ($key.GetValue('Service') -ne 'usbccgp' -or $driver -notmatch $script:driverPattern) { return }
+        if (-not (Test-DeviceDriver $key.GetValue('Service') $driver $key.GetValue('CompatibleIDs'))) { return }
         $hardwareIds = @($key.GetValue('HardwareID') | Where-Object { Test-ParentHardwareId $Id $_ } | Sort-Object -Unique)
         if ($hardwareIds.Count -ne 1) { return }
         return @{ HardwareId = $hardwareIds[0].ToUpperInvariant(); Driver = $driver }
@@ -308,7 +419,7 @@ function Get-JournalHardwareId($Journal) {
         if ($Journal.Driver -match $script:legacyDriverPattern -and (Test-ParentHardwareId $Journal.Id $script:legacyHardwareId)) {
             return $script:legacyHardwareId
         }
-    } elseif ($Journal.Version -eq 2 -and (Test-ParentHardwareId $Journal.Id $Journal.HardwareId)) {
+    } elseif ($Journal.Version -in 2, 3 -and (Test-ParentHardwareId $Journal.Id $Journal.HardwareId)) {
         return $Journal.HardwareId
     }
 }
@@ -321,35 +432,39 @@ function Assert-DeviceIdentity($Journal) {
     }
 }
 
+function Read-UsbLocation([string]$Id) { [ReimsUsb]::Location($Id) }
+
 function Get-UsbCandidate($Device) {
     $id = $Device.InstanceId
     if ($Device.Status -ne 'OK') { return }
     $identity = Read-DeviceIdentity $id
     if (-not $identity) { return }
-    $props = Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Parent, DEVPKEY_Device_Address, DEVPKEY_Device_Driver
-    $hub = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Parent').Data
-    $port = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Address').Data
-    $driver = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Driver').Data
+    $location = Read-UsbLocation $id
+    $hub = $location.Hub
+    $port = $location.Port
+    $driver = $location.Driver
     if (-not $hub -or $port -lt 1 -or $port -gt 255 -or $driver -ne $identity.Driver) { return }
     $name = if ($Device.FriendlyName) { $Device.FriendlyName } else { 'USB composite device' }
-    return @{ Id = $id; Name = $name; Hub = $hub; Port = [int]$port; Driver = $driver; HardwareId = $identity.HardwareId }
+    return @{ Id = $id; Name = $name; Hub = $hub; Port = [int]$port; Driver = $driver
+        HardwareId = $identity.HardwareId; Inf = (Get-DriverInfPath $id) }
 }
 
 function Get-UsbDeviceList {
+    Initialize-Native
     $devices = @(foreach ($device in (Get-PnpDevice -PresentOnly)) {
         try { $candidate = Get-UsbCandidate $device } catch { continue }
         if ($candidate) {
-            [ordered]@{ id = $candidate.Id; name = $candidate.Name; hardware_id = $candidate.HardwareId; hub_instance = $candidate.Hub; hub_port = $candidate.Port }
+            [ordered]@{ id = $candidate.Id; name = $candidate.Name; hardware_id = $candidate.HardwareId; hub_instance = $candidate.Hub; hub_port = $candidate.Port; bluetooth = ($candidate.Driver -match $script:bluetoothDriverPattern) }
         }
     })
     ConvertTo-Json -InputObject $devices -Compress
 }
 
 function Get-SelectedDevice([string]$Id) {
-    if ($Id -notmatch $script:idPattern) { Refuse 'Select a USB composite parent device.' }
+    if ($Id -notmatch $script:idPattern) { Refuse 'Select a physical USB device.' }
     $parents = @(Get-PnpDevice -PresentOnly -InstanceId $Id -ErrorAction SilentlyContinue | Where-Object InstanceId -EQ $Id)
     if ($parents.Count -ne 1 -or -not ($selected = Get-UsbCandidate $parents[0])) {
-        Refuse 'The selected USB device is unavailable or does not use the Windows composite driver.'
+        Refuse 'The selected USB composite device or USB Bluetooth radio is unavailable.'
     }
     $shared = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\usbipd-win\Devices')
     if ($shared) {
@@ -419,6 +534,54 @@ function Assert-SameDevice($Expected, $Current) {
         $Current.Hub -ne $Expected.Hub -or $Current.Port -ne $Expected.Port) {
         Refuse 'Reconnect the same device to its original USB port.'
     }
+}
+
+function Read-DeviceHardwareId([string]$Id) {
+    if ($Id -notmatch $script:idPattern) { return }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$script:control\Enum\$Id")
+    if (-not $key) { return }
+    try {
+        $ids = @($key.GetValue('HardwareID') | Where-Object { Test-ParentHardwareId $Id $_ } | Sort-Object -Unique)
+        if ($ids.Count -eq 1) { return $ids[0].ToUpperInvariant() }
+    } finally { $key.Dispose() }
+}
+
+function Get-RadioDriverState($Journal) {
+    $device = @(Get-PnpDevice -PresentOnly -InstanceId $Journal.Id -ErrorAction SilentlyContinue |
+        Where-Object InstanceId -EQ $Journal.Id)
+    if ($device.Count -ne 1) { return }
+    $location = Read-UsbLocation $Journal.Id
+    if (-not $location -or $location.Hub -ne $Journal.Hub -or $location.Port -ne $Journal.Port) { return }
+    if ((Read-DeviceHardwareId $Journal.Id) -ne $Journal.HardwareId) { return }
+    return @{
+        Status = $device[0].Status
+        Service = $device[0].Service
+        Inf = Get-DriverInfPath $Journal.Id
+        HardwareId = $Journal.HardwareId
+        Hub = $location.Hub
+        Port = [int]$location.Port
+    }
+}
+
+function Assert-RadioDriverBound($Journal) {
+    $state = Get-RadioDriverState $Journal
+    if (-not $state -or $state.Status -ne 'OK' -or $state.Service -ne 'libusb0' -or
+        -not $Journal.Package -or $state.Inf -ne $Journal.Package) {
+        Refuse 'Windows did not bind the selected Bluetooth radio to the expected driver package.'
+    }
+}
+
+function Wait-ForRadioDriverBound($Journal, [int]$TimeoutSeconds = 30) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $state = Get-RadioDriverState $Journal
+        if ($state -and $state.Status -eq 'OK' -and $state.Service -eq 'libusb0' -and
+            $state.Inf -eq $Journal.Package) {
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Refuse 'Windows did not bind the selected Bluetooth radio to the expected driver package.'
 }
 
 function Wait-ForReplug($Pipe, $Owner, $Journal, [long]$Before, [int]$TimeoutSeconds = $script:replugTimeoutSeconds) {
@@ -511,6 +674,194 @@ function Read-DriverBytes([string]$Directory) {
     return ,$bytes
 }
 
+function Read-WdiSimple([string]$Path) {
+    if (-not $Path -or $Path -notmatch '\A[A-Za-z]:[\\/]' -or $Path.Substring(2).Contains(':')) {
+        Refuse 'The Bluetooth driver helper is missing.'
+    }
+    $path = [IO.Path]::GetFullPath($Path)
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+    if ($drive.DriveType -notin 'Fixed', 'Removable') { Refuse 'Use the pinned driver helper from a local disk.' }
+    for ($part = $path; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        if (([IO.File]::GetAttributes($part) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Refuse 'The Bluetooth driver helper is reached through a symbolic link or junction.'
+        }
+    }
+    $file = [IO.File]::OpenRead($path)
+    try {
+        if ($file.Length -ne 1116160) { Refuse 'The Bluetooth driver helper has an unexpected size.' }
+        $reader = [IO.BinaryReader]::new($file)
+        try { $bytes = $reader.ReadBytes([int]$file.Length) } finally { $reader.Dispose() }
+    } finally { $file.Dispose() }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') } finally { $sha.Dispose() }
+    if ($hash -cne $script:wdiSha256) { Refuse 'The Bluetooth driver helper differs from the pinned libwdi build.' }
+    return $path
+}
+
+function Get-RadioIds([string]$HardwareId) {
+    if ($HardwareId -notmatch '\AUSB\\VID_([0-9a-f]{4})&PID_([0-9a-f]{4})&REV_[0-9a-f]{4}\z') {
+        Refuse 'The Bluetooth radio hardware identifier is invalid.'
+    }
+    return @{ Vendor = $Matches[1]; Product = $Matches[2] }
+}
+
+function Get-PublishedPackages {
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in @(& pnputil.exe /enum-drivers)) {
+        foreach ($match in [regex]::Matches($line, '\boem\d+\.inf\b', 'IgnoreCase')) {
+            [void]$names.Add($match.Value.ToLowerInvariant())
+        }
+    }
+    return @($names)
+}
+
+function Test-PackageText([string]$Text, $Ids) {
+    $device = [regex]::Escape("VID_$($Ids.Vendor)&PID_$($Ids.Product)")
+    return $Text -match ('(?im)^\s*DeviceID\s*=\s*"' + $device + '"\s*$') -and
+        $Text -match '(?im)^\s*CatalogFile\s*=\s*reims-usb\.cat\s*$'
+}
+
+function Test-OwnedPackage([string]$Name, $Ids) {
+    if ($Name -notmatch '\Aoem\d+\.inf\z') { return $false }
+    $path = [IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'INF', $Name)
+    if (-not [IO.File]::Exists($path)) { return $false }
+    return Test-PackageText ([IO.File]::ReadAllText($path)) $Ids
+}
+
+function Get-OwnedPackages($Journal) {
+    $ids = Get-RadioIds $Journal.HardwareId
+    $before = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in @($Journal.PackagesBefore)) { [void]$before.Add($name) }
+    return @(Get-PublishedPackages | Where-Object { -not $before.Contains($_) -and (Test-OwnedPackage $_ $ids) } | Sort-Object)
+}
+
+function Get-DriverInfPath([string]$Id) {
+    $property = Get-PnpDeviceProperty -InstanceId $Id -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop
+    if ($property.Data -notmatch '\Aoem\d+\.inf\z') { return }
+    return $property.Data.ToLowerInvariant()
+}
+
+function Get-CertificateStores {
+    return @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher',
+        'Cert:\CurrentUser\Root', 'Cert:\CurrentUser\TrustedPublisher')
+}
+
+function Get-CertificateThumbprints {
+    $items = foreach ($store in Get-CertificateStores) {
+        Get-ChildItem -LiteralPath $store -ErrorAction Stop
+    }
+    return @($items.Thumbprint | Sort-Object -Unique)
+}
+
+function Get-LibwdiCertificatesBySubject($Journal) {
+    $ids = Get-RadioIds $Journal.HardwareId
+    $subject = "CN=USB\VID_$($ids.Vendor)&PID_$($ids.Product) (libwdi autogenerated)"
+    $thumbprints = foreach ($store in Get-CertificateStores) {
+        foreach ($certificate in Get-ChildItem -LiteralPath $store -ErrorAction Stop |
+            Where-Object { $_.Subject -eq $subject }) {
+            $certificate.Thumbprint
+        }
+    }
+    return @($thumbprints | Sort-Object -Unique)
+}
+
+function Get-LibwdiCertificates($Journal) {
+    $before = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($thumbprint in @($Journal.CertificatesBefore)) { [void]$before.Add($thumbprint) }
+    return @(Get-LibwdiCertificatesBySubject $Journal | Where-Object { -not $before.Contains($_) })
+}
+
+function Get-PackageDirectory($Journal) {
+    if ($Journal.Cookie -cnotmatch '\A[a-f0-9]{32}\z') { Refuse 'Invalid saved session identifier.' }
+    $base = [Environment]::GetFolderPath('CommonApplicationData')
+    $root = [IO.Path]::Combine($base, 'Reims', 'WindowsUsb')
+    $path = [IO.Path]::Combine($root, $Journal.Cookie)
+    foreach ($part in @([IO.Path]::Combine($base, 'Reims'), $root, $path)) {
+        if ([IO.Directory]::Exists($part) -and
+            (([IO.File]::GetAttributes($part) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            Refuse 'The temporary Bluetooth driver directory is a reparse point.'
+        }
+    }
+    return $path
+}
+
+function Remove-PackageDirectory($Journal) {
+    $path = Get-PackageDirectory $Journal
+    if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) }
+}
+
+function Remove-LibwdiCertificates($Journal) {
+    $thumbprints = @(@($Journal.Certificates) + @(Get-LibwdiCertificates $Journal) |
+        Where-Object { $_ -match '\A[0-9A-F]{40}\z' } |
+        Sort-Object -Unique)
+    if (-not $thumbprints.Count) { return }
+    foreach ($store in Get-CertificateStores) {
+        foreach ($certificate in @(Get-ChildItem -LiteralPath $store -ErrorAction SilentlyContinue |
+            Where-Object { $_.Thumbprint -in $thumbprints })) {
+            Remove-Item -LiteralPath $certificate.PSPath -Force
+        }
+    }
+}
+
+function Invoke-LibwdiExtract($Journal, [string]$WdiSimple) {
+    $ids = Get-RadioIds $Journal.HardwareId
+    $directory = Get-PackageDirectory $Journal
+    if ([IO.Directory]::Exists($directory)) { Refuse 'The temporary Bluetooth driver directory already exists.' }
+    $args = @(
+        '--name', "USB $($ids.Vendor):$($ids.Product)",
+        '--manufacturer', 'Reims',
+        '--vid', "0x$($ids.Vendor)",
+        '--pid', "0x$($ids.Product)",
+        '--type', '1',
+        '--dest', $directory,
+        '--inf', 'reims-usb.inf',
+        '--silent',
+        '--timeout', '120000',
+        '--extract'
+    )
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $WdiSimple
+    $info.WorkingDirectory = [Environment]::SystemDirectory
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($arg in $args) { $info.ArgumentList.Add($arg) }
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) { $process.Kill(); Refuse 'The Bluetooth driver helper timed out.' }
+        if ($process.ExitCode -ne 0) { Refuse "The Bluetooth driver helper failed with code $($process.ExitCode)." }
+    } finally { $process.Dispose() }
+    foreach ($name in 'reims-usb.inf', 'reims-usb.cat') {
+        if (-not [IO.File]::Exists([IO.Path]::Combine($directory, $name))) {
+            Refuse 'The Bluetooth driver helper did not create its signed package.'
+        }
+    }
+    $Journal.Certificates = @(Get-LibwdiCertificates $Journal)
+    if (-not $Journal.Certificates.Count) { Refuse 'The Bluetooth driver helper did not publish its signing certificate.' }
+    $signature = Get-AuthenticodeSignature -LiteralPath ([IO.Path]::Combine($directory, 'reims-usb.cat'))
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -notin $Journal.Certificates) {
+        Refuse 'The Bluetooth driver helper did not create a trusted signed package.'
+    }
+    Save-Journal $Journal
+}
+
+function Install-LibwdiPackage($Journal) {
+    $directory = Get-PackageDirectory $Journal
+    $inf = [IO.Path]::Combine($directory, 'reims-usb.inf')
+    if (-not [IO.File]::Exists($inf)) { Refuse 'The prepared Bluetooth driver package is missing.' }
+    Invoke-SystemTool 'pnputil.exe' @('/add-driver', $inf) @(0, 3010)
+    $owned = @(Get-OwnedPackages $Journal)
+    if ($owned.Count -ne 1) { Refuse 'Windows did not add exactly one matching Bluetooth driver package.' }
+    $Journal.Package = $owned[0]
+    Save-Journal $Journal
+    $systemInf = [IO.Path]::Combine([Environment]::GetFolderPath('Windows'), 'INF', $Journal.Package)
+    $description = [ReimsUsb]::InstallDriver($Journal.Id, $systemInf)
+    if ([string]::IsNullOrWhiteSpace($description)) { Refuse 'Windows did not report the installed Bluetooth driver.' }
+}
+
 function Install-Filter($Journal, [byte[]]$Bytes) {
     $image = Get-ImageFile $Journal
     # CreateNew inside the protected drivers directory. The pinned bytes we verified are the bytes we write.
@@ -576,13 +927,30 @@ function Read-Journal {
         if ($journal.Stage -notin 'prepared', 'device', 'restored' -or
             -not (Get-JournalHardwareId $journal) -or $journal.Driver -notmatch $script:driverPattern -or
             -not $journal.Hub -or $journal.Port -lt 1 -or $journal.Port -gt 255 -or
-            $journal.Cookie -cnotmatch '\A[a-f0-9]{32}\z' -or $journal.Original.Count -ne $script:settings.Count) {
+            $journal.Cookie -cnotmatch '\A[a-f0-9]{32}\z') {
             Refuse 'The Windows driver recovery record has an unexpected format.'
         }
-        foreach ($name in $script:settings) {
-            if ($journal.Original[$name].Kind -notin 'Absent', 'MultiString') {
-                Refuse 'The Windows driver recovery record contains an invalid upper filter value.'
+        if ($journal.Version -eq 3) {
+            if ($journal.Kind -notin 'filter', 'driver' -or -not $journal.Original -or
+                $journal.Original.Count -ne $script:settings.Count) {
+                Refuse 'The Windows driver recovery record has an unexpected format.'
             }
+            foreach ($name in $script:settings) {
+                if ($journal.Original[$name].Kind -notin 'Absent', 'MultiString') {
+                    Refuse 'The Windows driver recovery record contains an invalid upper filter value.'
+                }
+            }
+            if ($journal.Kind -eq 'driver') {
+                if ($journal.OriginalInf -notmatch '\Aoem\d+\.inf\z' -or
+                    $null -eq $journal.PackagesBefore -or $null -eq $journal.CertificatesBefore -or
+                    $null -eq $journal.Certificates -or
+                    ($journal.Package -and $journal.Package -notmatch '\Aoem\d+\.inf\z') -or
+                    @($journal.Certificates | Where-Object { $_ -notmatch '\A[0-9A-F]{40}\z' }).Count) {
+                    Refuse 'The Bluetooth driver recovery record has an unexpected format.'
+                }
+            }
+        } elseif ($journal.Version -eq 2 -and $journal.Original.Count -ne $script:settings.Count) {
+            Refuse 'The Windows driver recovery record has an unexpected format.'
         }
         return $journal
     }
@@ -621,8 +989,9 @@ function New-Journal($Selected) {
         Refuse 'This host already has libusb0 installed. Its existing driver was preserved.'
     }
     Assert-ExclusiveUse $Selected
+    $kind = if ($Selected.Driver -match $script:bluetoothDriverPattern) { 'driver' } else { 'filter' }
     $journal = @{
-        Version = 2; Cookie = [guid]::NewGuid().ToString('N'); Stage = 'prepared'
+        Version = 3; Kind = $kind; Cookie = [guid]::NewGuid().ToString('N'); Stage = 'prepared'
         Id = $Selected.Id; HardwareId = $Selected.HardwareId; Driver = $Selected.Driver
         Hub = $Selected.Hub; Port = $Selected.Port; Original = [ordered]@{}
     }
@@ -633,10 +1002,83 @@ function New-Journal($Selected) {
         $journal.Original.UpperFilters.Value -contains 'libusb0' -or $lower.Value -contains 'libusb0') {
         Refuse 'The USB device has an unsupported Windows filter configuration.'
     }
+    if ($kind -eq 'driver') {
+        if ($Selected.Inf -notmatch '\Aoem\d+\.inf\z') {
+            Refuse 'The Bluetooth radio does not have an OEM Windows driver package.'
+        }
+        if (@(Get-LibwdiCertificatesBySubject $Selected).Count) {
+            Refuse 'A previous libwdi certificate exists for this Bluetooth radio. Remove it before retrying.'
+        }
+        $journal.OriginalInf = $Selected.Inf
+        $journal.PackagesBefore = @(Get-PublishedPackages)
+        $journal.CertificatesBefore = @(Get-CertificateThumbprints)
+        $journal.Certificates = @()
+        $journal.Package = ''
+    }
     return $journal
 }
 
+function Remove-RadioDriverPackages($Journal) {
+    $packages = @()
+    if ($Journal.Package) { $packages += $Journal.Package }
+    $packages += @(Get-OwnedPackages $Journal)
+    $available = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in @(Get-PublishedPackages)) { [void]$available.Add($name) }
+    foreach ($package in @($packages | Sort-Object -Unique)) {
+        if ($package -notmatch '\Aoem\d+\.inf\z') { Refuse 'The Bluetooth driver recovery record contains an invalid package name.' }
+        if ($available.Contains($package)) {
+            Invoke-SystemTool 'pnputil.exe' @('/delete-driver', $package, '/uninstall', '/force') @(0, 3010)
+        }
+    }
+}
+
+function Wait-ForWindowsRadioDriver($Journal) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 30) {
+        $state = Get-RadioDriverState $Journal
+        if ($state -and $state.Status -eq 'OK' -and $state.Service -eq 'BTHUSB' -and
+            $state.Inf -eq $Journal.OriginalInf) {
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Refuse 'The Bluetooth radio did not return to its original Windows driver.'
+}
+
+function Restore-DriverTransaction($Journal) {
+    $state = Get-RadioDriverState $Journal
+    $owned = @(Get-OwnedPackages $Journal)
+    if ($state -and $state.Service -eq 'BTHUSB') {
+        if ($state.Inf -ne $Journal.OriginalInf) {
+            Refuse 'The Bluetooth radio returned with an unexpected Windows driver.'
+        }
+    } elseif ($state -and $state.Service -eq 'libusb0') {
+        $expected = if ($Journal.Package) { $Journal.Package } else { $owned -contains $state.Inf }
+        if (-not $expected) {
+            Refuse 'The Bluetooth radio or its active driver changed outside this session.'
+        }
+    } elseif ($state) {
+        Refuse 'The Bluetooth radio or its active driver changed outside this session.'
+    }
+
+    Remove-RadioDriverPackages $Journal
+    $state = Get-RadioDriverState $Journal
+    if ($state -and $state.Service -eq 'libusb0') {
+        Invoke-SystemTool 'pnputil.exe' @('/remove-device', $Journal.Id) @(0, 3010)
+    }
+    Invoke-SystemTool 'pnputil.exe' @('/scan-devices') @(0, 3010)
+    if (Read-FilterService) { Remove-FilterService }
+    Wait-ForWindowsRadioDriver $Journal
+    Remove-LibwdiCertificates $Journal
+    Remove-PackageDirectory $Journal
+}
+
 function Restore-Transaction($Journal, [scriptblock]$NotifyUnplug) {
+    if ($Journal.Version -eq 3 -and $Journal.Kind -eq 'driver') {
+        Restore-DriverTransaction $Journal
+        Clear-Journal
+        return
+    }
     if ($Journal.Stage -eq 'device') {
         Assert-DeviceIdentity $Journal
         Assert-ExclusiveUse $Journal
@@ -728,35 +1170,56 @@ function Invoke-DriverSession {
         }
         $recoveryPending = $false
         if (-not $Recover) {
-            $bytes = Read-DriverBytes $DriverDir
             $device = Get-SelectedDevice $selectedId
+            $radio = $device.Driver -match $script:bluetoothDriverPattern
+            if ($radio) { $wdiPath = Read-WdiSimple $WdiSimple }
+            else { $bytes = Read-DriverBytes $DriverDir }
             Send-Status $pipe 'selected' @{ instance_id = $device.Id; hardware_id = $device.HardwareId; hub_instance = $device.Hub; hub_port = $device.Port }
             if ((Wait-Signal $pipe $owner 'B') -eq 'B') {
                 Assert-SameDevice $device (Get-SelectedDevice $device.Id)
                 $before = Get-DeviceArrival $device
                 if ($before -eq 0) { Refuse 'The selected USB device disconnected before filter preparation.' }
                 $baselineStack = @(Get-EffectiveStack $device)
-                if ($baselineStack -notcontains '\Driver\usbccgp' -or $baselineStack -contains '\Driver\libusb0') {
+                $functionDriver = if ($radio) { '\Driver\BTHUSB' } else { '\Driver\usbccgp' }
+                if ($baselineStack -notcontains $functionDriver -or $baselineStack -contains '\Driver\libusb0') {
                     Refuse 'The USB device does not have its expected Windows device stack.'
                 }
                 $prepared = New-Journal $device
                 Save-Journal $prepared
                 $journal = $prepared
-                Install-Filter $journal $bytes
-                Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
-                $journal.Stage = 'device'
-                Save-Journal $journal
-                Set-ProbeFilter $journal
-                Send-Status $pipe 'replug' @{ timeout_seconds = $script:replugTimeoutSeconds }
-                if (Wait-ForReplug $pipe $owner $journal $before) {
+                if ($radio) {
+                    Invoke-LibwdiExtract $journal $wdiPath
+                    Install-LibwdiPackage $journal
+                    Wait-ForRadioDriverBound $journal
+                    $journal.Stage = 'device'
+                    Save-Journal $journal
+                    Send-Status $pipe 'replug' @{ timeout_seconds = $script:replugTimeoutSeconds; restarting_radio = $true }
                     Send-Status $pipe 'probe'
                     if ((Wait-Signal $pipe $owner 'P') -eq 'P') {
-                        Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
+                        Assert-RadioDriverBound $journal
                         $arrival = Get-DeviceArrival $journal
                         # Managed sessions end on release, process exit or device loss.
                         $activeTimeout = if ($ManagedSession) { -1 } else { $script:activeTimeoutSeconds }
                         Send-Status $pipe 'switch' @{ timeout_seconds = $activeTimeout }
                         $null = Wait-Signal $pipe $owner 'R' $journal.Id $arrival -ActiveTimeoutSeconds $activeTimeout
+                    }
+                } else {
+                    Install-Filter $journal $bytes
+                    Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
+                    $journal.Stage = 'device'
+                    Save-Journal $journal
+                    Set-ProbeFilter $journal
+                    Send-Status $pipe 'replug' @{ timeout_seconds = $script:replugTimeoutSeconds; restarting_radio = $false }
+                    if (Wait-ForReplug $pipe $owner $journal $before) {
+                        Send-Status $pipe 'probe'
+                        if ((Wait-Signal $pipe $owner 'P') -eq 'P') {
+                            Assert-SameDevice $journal (Get-SelectedDevice $journal.Id)
+                            $arrival = Get-DeviceArrival $journal
+                            # Managed sessions end on release, process exit or device loss.
+                            $activeTimeout = if ($ManagedSession) { -1 } else { $script:activeTimeoutSeconds }
+                            Send-Status $pipe 'switch' @{ timeout_seconds = $activeTimeout }
+                            $null = Wait-Signal $pipe $owner 'R' $journal.Id $arrival -ActiveTimeoutSeconds $activeTimeout
+                        }
                     }
                 }
             }

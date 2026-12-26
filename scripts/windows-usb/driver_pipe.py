@@ -64,12 +64,17 @@ def worker_script():
     return Path(__file__).with_name("driver-session.ps1")
 
 
+def wdi_simple():
+    bundled = Path(__file__).resolve().parent.parent / "deps" / "libwdi" / "wdi-simple.exe"
+    return bundled if bundled.is_file() else None
+
+
 def list_devices():
     result = subprocess.run([powershell(), "-NoProfile", "-NonInteractive",
                              "-File", str(worker_script()), "-ListDevices"],
                             capture_output=True, check=False, encoding="utf-8", timeout=45)
     if result.returncode != 0:
-        raise OSError("Windows could not enumerate USB composite devices")
+        raise OSError("Windows could not enumerate USB devices")
     devices = json.loads(result.stdout.lstrip("\ufeff"))
     if not isinstance(devices, list):
         raise ValueError("Windows returned an invalid USB device list")
@@ -80,16 +85,18 @@ class SessionCancelled(Exception):
     """The UI requested release before the session finished."""
 
 
-def worker_arguments(directory, token, managed):
+def worker_arguments(directory, token, managed, wdi=None):
     args = ["-NoProfile", "-NonInteractive", "-File", str(worker_script()),
             "-DriverDir", str(directory), "-OwnerPid", str(os.getpid()), "-Token", token]
+    if wdi:
+        args.extend(["-WdiSimple", str(wdi)])
     if managed:
         args.append("-ManagedSession")
     return args
 
 
 class Driver:
-    def __init__(self, directory, *, managed=False):
+    def __init__(self, directory, *, managed=False, wdi=None):
         self.api = ct.WinDLL("kernel32", use_last_error=True)
         self.api.GetProcessId.argtypes = (wt.HANDLE,)
         self.api.GetProcessId.restype = wt.DWORD
@@ -112,7 +119,8 @@ class Driver:
         self.stream = None
         self.buffer = bytearray()
         pwsh = powershell()
-        args = worker_arguments(directory, token, managed)
+        selected_wdi = Path(wdi) if wdi else wdi_simple()
+        args = worker_arguments(directory, token, managed, selected_wdi)
         # The OS displays the UAC consent dialog. Only the driver supervisor is elevated.
         sei = ShellExecuteInfo(cbSize=ct.sizeof(ShellExecuteInfo), fMask=0x40 | 0x100,
                                lpVerb="runas", lpFile=pwsh, lpParameters=subprocess.list2cmdline(args), nShow=0)
@@ -213,11 +221,11 @@ class Driver:
 
 
 @contextmanager
-def driver_session(directory, instance_id, *, managed=False, report=None):
+def driver_session(directory, instance_id, *, managed=False, report=None, wdi=None):
     selection = instance_id.encode("ascii")
     if not selection or len(selection) > 255 or b"\n" in selection or b"\r" in selection:
         raise ValueError("invalid USB device instance selector")
-    driver = Driver(directory, managed=managed)
+    driver = Driver(directory, managed=managed, wdi=wdi)
     try:
         driver.connect()
         driver.stream.write(selection + b"\n")

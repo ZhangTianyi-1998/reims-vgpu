@@ -76,6 +76,15 @@ $legacyJournal.Version = 1
 $legacyJournal.Remove('HardwareId')
 $legacyJournal.Id = 'USB\VID_05AC&PID_12AB\FIXTURE'
 $legacyJournal.Driver = '{88bae032-5a81-49f0-bc3d-a4ff138216d6}\0001'
+$driverJournal = @{
+    Version = 3; Kind = 'driver'; Cookie = ('b' * 32); Stage = 'device'
+    Id = 'USB\VID_8087&PID_0026\FIXTURE_RADIO'; HardwareId = 'USB\VID_8087&PID_0026&REV_0001'
+    Driver = '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\0000'
+    Hub = 'USB\ROOT_HUB30\FIXTURE'; Port = 3
+    Original = [ordered]@{ UpperFilters = $originals.UpperFilters }
+    OriginalInf = 'oem17.inf'; PackagesBefore = @('oem01.inf')
+    CertificatesBefore = @('A' * 40); Certificates = @('B' * 40); Package = 'oem29.inf'
+}
 
 class FixtureRegistryKey {
     [hashtable]$Values = @{}
@@ -124,8 +133,22 @@ function Test-RegistryRoundTrip {
     $fake.Id = $journal.Id
     Save-Journal $fake
     Expect-Failure { Read-Journal } '*unexpected format*'
+    Save-Journal $driverJournal
+    $restoredDriver = Read-Journal
+    Assert ($restoredDriver.Kind -ceq 'driver' -and $restoredDriver.Package -ceq 'oem29.inf' -and
+        $restoredDriver.Certificates[0] -ceq ('B' * 40)) 'driver journal round-trip'
+    foreach ($mutation in @(
+        @{ Field = 'OriginalInf'; Value = 'C:\foreign.inf'; Pattern = '*unexpected format*' },
+        @{ Field = 'Package'; Value = 'C:\foreign.inf'; Pattern = '*unexpected format*' },
+        @{ Field = 'Certificates'; Value = @('not-a-thumbprint'); Pattern = '*unexpected format*' }
+    )) {
+        $invalid = Copy-Object $driverJournal
+        $invalid[$mutation.Field] = $mutation.Value
+        Save-Journal $invalid
+        Expect-Failure { Read-Journal } $mutation.Pattern
+    }
     Clear-Journal
-    Assert ($null -eq (Read-Journal) -and $journalKey.Flushes -eq 5) 'journal clearance or missing flush'
+    Assert ($null -eq (Read-Journal) -and $journalKey.Flushes -eq 9) 'journal clearance or missing flush'
 }
 Test-RegistryRoundTrip
 
@@ -139,17 +162,13 @@ function Test-ReadOnlyDeviceList {
     function Read-DeviceIdentity([string]$Id) {
         if (Test-ParentHardwareId $Id $journal.HardwareId) { return @{ HardwareId = $journal.HardwareId; Driver = $journal.Driver } }
     }
-    function Get-PnpDeviceProperty($InstanceId, $KeyName) {
+    function Read-UsbLocation($InstanceId) {
         Assert ($InstanceId -ceq $journal.Id) 'queried an unexpected USB node'
-        foreach ($name in $KeyName) {
-            $data = switch ($name) {
-                'DEVPKEY_Device_Parent' { $journal.Hub }
-                'DEVPKEY_Device_Address' { $journal.Port }
-                'DEVPKEY_Device_Driver' { $journal.Driver }
-                default { throw 'Unexpected device property.' }
-            }
-            [pscustomobject]@{ KeyName = $name; Data = $data }
-        }
+        return @{ Hub = $journal.Hub; Port = $journal.Port; Driver = $journal.Driver }
+    }
+    function Get-PnpDeviceProperty($InstanceId, $KeyName) {
+        Assert ($InstanceId -ceq $journal.Id -and $KeyName -ceq 'DEVPKEY_Device_DriverInfPath') 'unexpected device property'
+        return [pscustomobject]@{ Data = 'oem17.inf' }
     }
     function Save-Journal { throw 'Listing wrote a journal.' }
     function Write-DeviceValue { throw 'Listing changed Windows device state.' }
@@ -162,6 +181,39 @@ function Test-ReadOnlyDeviceList {
     Assert ((Get-UsbDeviceList) -ceq '[]') 'empty listing must remain a JSON array'
 }
 Test-ReadOnlyDeviceList
+
+function Test-BluetoothRadioIdentity {
+    $radio = Copy-Object $journal
+    $radio.Driver = '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\0000'
+    $hci = 'USB\Class_E0&SubClass_01&Prot_01'
+    Assert (Test-DeviceDriver 'BTHUSB' $radio.Driver @($hci)) 'USB HCI radio not admitted'
+    Assert (-not (Test-DeviceDriver 'BTHUSB' $radio.Driver @('USB\Class_E0'))) 'non-HCI radio admitted'
+    Assert (-not (Test-DeviceDriver 'BthEnum' $radio.Driver @($hci))) 'Bluetooth child admitted'
+    Assert (-not (Test-DeviceDriver 'BTHUSB' $journal.Driver @($hci))) 'wrong setup class admitted'
+}
+Test-BluetoothRadioIdentity
+
+function Test-BluetoothDriverProperties {
+    $ids = @{ Vendor = '8087'; Product = '0026' }
+    $inf = @'
+[Version]
+CatalogFile=reims-usb.cat
+
+[Strings]
+DeviceID="VID_8087&PID_0026"
+'@
+    Assert (Test-PackageText $inf $ids) 'matching libwdi package was not admitted'
+    Assert (-not (Test-PackageText ($inf -replace '0026', '0030') $ids)) 'foreign product package was admitted'
+    Assert (-not (Test-PackageText ($inf -replace 'reims-usb\.cat', 'foreign.cat') $ids)) 'foreign catalog package was admitted'
+    Assert (-not (Test-OwnedPackage 'foreign.inf' $ids)) 'foreign package name was admitted'
+
+    function Get-PnpDeviceProperty($InstanceId, $KeyName) {
+        Assert ($InstanceId -ceq $driverJournal.Id -and $KeyName -ceq 'DEVPKEY_Device_DriverInfPath') 'unexpected driver property'
+        return [pscustomobject]@{ Data = 'OEM17.INF' }
+    }
+    Assert ((Get-DriverInfPath $driverJournal.Id) -ceq 'oem17.inf') 'active OEM package was not normalized'
+}
+Test-BluetoothDriverProperties
 
 function Test-RecoveryIdentity {
     $identity = @{ HardwareId = 'USB\VID_05AC&PID_12AB&REV_1503'; Driver = $legacyJournal.Driver }
@@ -387,5 +439,64 @@ $script:foreignUse = $false
 Remove-OwnedDriver $journal
 Remove-OwnedDriver $journal
 Assert ($stopped -and $deleted) 'could not replay owned removal'
+
+function Test-DriverTransactionRecovery {
+    $script:driverState = $null
+    $script:driverOwned = @('oem29.inf')
+    $script:driverCalls = [Collections.Generic.List[string]]::new()
+    function Get-RadioDriverState($Journal) {
+        if ($script:driverState) { return Copy-Object $script:driverState }
+    }
+    function Get-OwnedPackages($Journal) { return @($script:driverOwned) }
+    function Remove-RadioDriverPackages($Journal) {
+        $script:driverCalls.Add('packages')
+    }
+    function Invoke-SystemTool([string]$Name, [string[]]$Arguments, [int[]]$Allowed = @(0)) {
+        $script:driverCalls.Add($Name + ' ' + ($Arguments -join ' '))
+    }
+    function Read-FilterService { return $null }
+    function Wait-ForWindowsRadioDriver($Journal) { $script:driverCalls.Add('wait') }
+    function Remove-LibwdiCertificates($Journal) { $script:driverCalls.Add('certificates') }
+    function Remove-PackageDirectory($Journal) { $script:driverCalls.Add('directory') }
+
+    $prepared = Copy-Object $driverJournal
+    $prepared.Stage = 'prepared'
+    Restore-DriverTransaction $prepared
+    Assert (($driverCalls -join ',') -ceq 'packages,pnputil.exe /scan-devices,wait,certificates,directory') 'prepared Bluetooth recovery'
+
+    $driverCalls.Clear()
+    $script:driverState = @{
+        Status = 'OK'; Service = 'libusb0'; Inf = 'oem29.inf'
+        HardwareId = $driverJournal.HardwareId; Hub = $driverJournal.Hub; Port = $driverJournal.Port
+    }
+    Restore-DriverTransaction $driverJournal
+    Assert (($driverCalls -join ',') -ceq
+        "packages,pnputil.exe /remove-device $($driverJournal.Id),pnputil.exe /scan-devices,wait,certificates,directory") 'active Bluetooth recovery'
+
+    $driverCalls.Clear()
+    $script:driverState = @{
+        Status = 'OK'; Service = 'libusb0'; Inf = 'oem31.inf'
+        HardwareId = $driverJournal.HardwareId; Hub = $driverJournal.Hub; Port = $driverJournal.Port
+    }
+    $script:driverOwned = @('oem31.inf')
+    $unknownPackage = Copy-Object $driverJournal
+    $unknownPackage.Package = ''
+    Restore-DriverTransaction $unknownPackage
+    Assert ($driverCalls[0] -ceq 'packages') 'unrecorded owned package was not recovered'
+
+    $driverCalls.Clear()
+    $script:driverOwned = @()
+    Expect-Failure { Restore-DriverTransaction $unknownPackage } '*changed outside*'
+    Assert ($driverCalls.Count -eq 0) 'foreign Bluetooth driver was touched'
+
+    $driverCalls.Clear()
+    $script:driverState = @{
+        Status = 'OK'; Service = 'BTHUSB'; Inf = 'oem99.inf'
+        HardwareId = $driverJournal.HardwareId; Hub = $driverJournal.Hub; Port = $driverJournal.Port
+    }
+    Expect-Failure { Restore-DriverTransaction $driverJournal } '*unexpected Windows driver*'
+    Assert ($driverCalls.Count -eq 0) 'foreign BTHUSB binding was touched'
+}
+Test-DriverTransactionRecovery
 
 Write-Output 'Windows USB device transaction fixtures passed.'

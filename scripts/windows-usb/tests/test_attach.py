@@ -124,7 +124,7 @@ class SessionTest(unittest.TestCase):
                 active.expect("probe", cancelled=self.state.cancelled)
         self.assertEqual([call.args for call in driver.stream.write.call_args_list], [(b"VALID-ASCII-SELECTOR\n",), (b"R",)])
         self.assertEqual(self.read_state()["phase"], "unplug")
-        create.assert_called_once_with(self.folder, managed=True)
+        create.assert_called_once_with(self.folder, managed=True, wdi=None)
         driver.api.CloseHandle.assert_called_once_with(driver.process)
 
     def test_managed_worker_flag_is_opt_in(self):
